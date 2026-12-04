@@ -625,6 +625,7 @@ func (session *recordSession) recordSnapshot(
 		InputProtocol:      session.classified.Protocol,
 		RequestedModel:     requestedModel,
 		ReasoningEffort:    session.reasoningEffort(),
+		ReasoningUpdate:    session.reasoningUpdate(),
 		Streaming:          session.classified.Streaming,
 		ServiceID:          session.endpointID,
 		LocalAccessTokenID: session.accessTokenID,
@@ -675,6 +676,10 @@ func (session *recordSession) recordSnapshot(
 	if preview := session.visibleInputPreview(); preview != "" {
 		record.InputPreview = &preview
 	}
+	if text := session.visibleInputText(); text != "" {
+		record.InputText = &text
+	}
+	record.MidTurnMessages = session.visibleMidTurnMessages()
 	record.Context = session.recordContext()
 	if session.project != "" {
 		project := session.project
@@ -1322,11 +1327,34 @@ func (session *recordSession) failFromStreamError() bool {
 	return true
 }
 
+// failFromCutOffStream fails a delivered stream the upstream closed before its
+// terminal event: the client received a partial reply.
+func (session *recordSession) failFromCutOffStream() bool {
+	if session == nil || session.upstreamScanner == nil {
+		return false
+	}
+	// Flush an unterminated last line before judging the stream.
+	_ = session.upstreamScanner.Usage()
+	if !session.upstreamScanner.cutOff() {
+		return false
+	}
+	session.status = contract.RequestStatusFailed
+	if session.errorSummary == nil {
+		summary := errorSummaryFromInference(
+			"upstream_stream_interrupted",
+			streamCutOffMessage,
+			true,
+		)
+		session.errorSummary = &summary
+	}
+	return true
+}
+
 func (session *recordSession) noteSucceeded() {
 	if session == nil {
 		return
 	}
-	if session.failFromStreamError() || session.failFromHTTPError() {
+	if session.failFromStreamError() || session.failFromHTTPError() || session.failFromCutOffStream() {
 		return
 	}
 	session.status = contract.RequestStatusSucceeded
@@ -1399,6 +1427,8 @@ func (session *recordSession) demoteCurrentAttemptToChild(
 	// The root carries the turn's preview and what the call carried; an
 	// attempt would only repeat them.
 	child.InputPreview = nil
+	child.InputText = nil
+	child.MidTurnMessages = nil
 	// The plugins took part in the request once, before any attempt.
 	child.PluginRecords = nil
 	child.Context = nil
@@ -2465,4 +2495,13 @@ func errorSummaryFromInference(code, message string, retryable bool) contract.Er
 		Message:   message,
 		Retryable: retryable,
 	}
+}
+
+// reasoningUpdate is the level the client's latest configuration_update set.
+func (session *recordSession) reasoningUpdate() *string {
+	if session.classified.ReasoningUpdate == nil {
+		return nil
+	}
+	level := *session.classified.ReasoningUpdate
+	return &level
 }

@@ -37,10 +37,13 @@ func (err methodNotAllowedError) Error() string {
 // Request describes the protocol facts needed before routing. It deliberately
 // contains no converted DTO: Alpha forwards the original HTTP request body.
 type Request struct {
-	ThinkingEnabled    *bool
-	Protocol           contract.ProtocolID
-	Model              string
-	ReasoningEffort    *string
+	ThinkingEnabled *bool
+	Protocol        contract.ProtocolID
+	Model           string
+	ReasoningEffort *string
+	// ReasoningUpdate is the level the latest configuration_update input
+	// item set; nil when the call carries none.
+	ReasoningUpdate    *string
 	Streaming          bool
 	PreviousResponseID string
 	ConversationID     string
@@ -51,6 +54,9 @@ type Request struct {
 	Conversation convo.RequestSummary
 	// lastUserText is classifier input only. Never persist, log, or cache it.
 	lastUserText string
+	// midTurn are the messages the user sent while the turn ran that this
+	// call delivers, raw; records carry them only as visibleMidTurnMessages.
+	midTurn []string
 	// body is the client's body as classify read it, for the plugins to read
 	// the turn from. Never persist, log, or forward it.
 	body []byte
@@ -193,12 +199,16 @@ func classify(request *http.Request, maxBodyBytes int64) (Request, error) {
 		result.Model = metadata.Model
 	}
 	result.ReasoningEffort = metadata.ReasoningEffort
+	result.ReasoningUpdate = metadata.ReasoningUpdate
 	result.ThinkingEnabled = metadata.ThinkingEnabled
 	result.PreviousResponseID = metadata.PreviousResponseID
 	result.ConversationID = metadata.ConversationID
 	result.InputPreview = metadata.InputPreview
 	result.Conversation = metadata.Conversation
 	result.body = metadata.raw
+	if result.Protocol == contract.ProtocolAnthropicMessages {
+		result.midTurn = claudeMidTurnMessages(metadata.fields)
+	}
 	if result.Protocol == contract.ProtocolOpenAIResponses {
 		result.codexTurn = metadata.codexTurn.or(codexTurnFromHeader(request.Header))
 	}
@@ -257,6 +267,7 @@ type requestMetadata struct {
 	ThinkingEnabled    *bool
 	Model              string
 	ReasoningEffort    *string
+	ReasoningUpdate    *string
 	Stream             bool
 	PreviousResponseID string
 	ConversationID     string
@@ -292,6 +303,7 @@ func inspectConversationBestEffort(result *Request, request *http.Request, maxBo
 		return raw, nil
 	}
 	result.ReasoningEffort = extractReasoningEffort(result.Protocol, fields)
+	result.ReasoningUpdate = extractReasoningUpdate(result.Protocol, fields)
 	summary, err := conversationPolicyFor(detectClientType(request.Header)).InspectFields(convoProto, fields)
 	if err != nil {
 		return raw, nil
@@ -387,6 +399,7 @@ func inspectJSONMetadata(request *http.Request, protocol contract.ProtocolID, ma
 		}
 	}
 	metadata.ReasoningEffort = extractReasoningEffort(protocol, fields)
+	metadata.ReasoningUpdate = extractReasoningUpdate(protocol, fields)
 	if raw, ok := fields["enable_thinking"]; ok {
 		var enabled bool
 		if json.Unmarshal(raw, &enabled) == nil {

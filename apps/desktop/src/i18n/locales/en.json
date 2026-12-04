@@ -2477,6 +2477,7 @@
     "clientType": "Client: {{client}}",
     "unknownClient": "Unknown client",
     "reasoningEffort": "Reasoning effort",
+    "reasoningEffortUpdate": "Reasoning level update",
     "redirectedTo": "redirected to",
     "modelRedirectNote": "Model redirect: {{from}} → {{to}}",
     "title": "Request records",
@@ -2734,6 +2735,7 @@
     "reasoning": "Reasoning",
     "reasoningTimed": "Reasoning · {{duration}}",
     "pasted": "Pasted content · {{count}} characters",
+    "midTurn": "Sent mid-turn",
     "systemNotes": "{{count}} system notes added by the client",
     "command": "Client command {{name}}",
     "privacyHits": "{{count}} values redacted",
@@ -3878,6 +3880,20 @@
     "testFailed": "Connection failed. Check the proxy address, authentication and target, then retry."
   },
   "clientSetup": {
+    "codexMenu": {
+      "limit": "Choose up to {{count}} models, including the default.",
+      "title": "Codex model menu",
+      "choose": "Choose visible models",
+      "levels": "Each model uses the reasoning levels its provider declares. LLM Metadata fills in missing levels.",
+      "defaultLevel": "Default {{level}}",
+      "noDefault": "Default unspecified",
+      "notAdjustable": "No adjustable effort",
+      "unknown": "No levels declared",
+      "savedEffort": "{{level}} · saved setting",
+      "restore": "Restore original configuration",
+      "restoreTitle": "Restore the original Codex configuration?",
+      "restoreBody": "Restore the previous settings and remove the model catalog AstrLink created. Later manual edits are preserved."
+    },
     "title": "Configure a client",
     "description": "Check the clients that use this token and write their config files at once.",
     "client": "Client",

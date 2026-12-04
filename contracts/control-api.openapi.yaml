@@ -386,6 +386,40 @@ paths:
         "400": { description: Invalid input. }
         "401": { description: Local control authentication required. }
         "404": { description: LLM Metadata lists no official model for it. }
+  /control/v1/model-metadata/resolve:
+    post:
+      x-astrlink-role: observer
+      x-astrlink-implementation-status: implemented
+      tags: [Services]
+      operationId: resolveModelMetadata
+      summary: Resolve official metadata for a token's Codex models in routing order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token_id, models]
+              properties:
+                token_id: { type: string, minLength: 1 }
+                models:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: { type: string, minLength: 1, maxLength: 256 }
+      responses:
+        "200":
+          description: Known entries keyed by the requested model ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  { $ref: "#/components/schemas/ModelMetadata" }
+        "400": { description: Invalid input. }
+        "401": { description: Local control authentication required. }
+        "404": { description: Unknown access token. }
   /control/v1/health:
     get:
       x-astrlink-role: public
@@ -7571,6 +7605,11 @@ components:
           minLength: 1
           maxLength: 32
           description: Reasoning level of the final attempt, in lowercase. It is the level the gateway's reasoning settings sent when they changed the request ("none" when they turned reasoning off), and otherwise the client's explicit level. A client's token budget or model name is never read as a level. Null when the client named no level and the settings left reasoning unchanged, and for historical records.
+        reasoning_effort_update:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: Reasoning level, in lowercase, that the latest configuration_update item in a Responses input set. Clients such as Pi change the level mid conversation this way and leave the top-level reasoning, which reasoning_effort reports, as it was. Absent when the call carries no such item with a known level.
         streaming:
           type: boolean
         route_id:
@@ -7653,6 +7692,19 @@ components:
           minLength: 1
           maxLength: 80
           description: Bounded title from the newest visible user text. URLs and obvious secrets are stripped; absolute file paths are shortened to their file names.
+        input_text:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: The whole user message behind input_preview, line breaks kept and obvious secrets cut out. Absent where input_preview is, and when the preview already says it all. Privacy redaction masks it like the preview.
+        mid_turn_messages:
+          type: array
+          maxItems: 8
+          description: Messages the user sent while the turn ran, which the client handed the model inside this call. Cleaned and masked like input_text.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 4096
         turn_index:
           type: [integer, "null"]
           minimum: 1
@@ -8206,6 +8258,11 @@ components:
           minLength: 1
           maxLength: 32
           description: Reasoning level of the final attempt, in lowercase. It is the level the gateway's reasoning settings sent when they changed the request ("none" when they turned reasoning off), and otherwise the client's explicit level. A client's token budget or model name is never read as a level. Null when the client named no level and the settings left reasoning unchanged, and for historical records.
+        reasoning_effort_update:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: The latest call's configuration_update reasoning level; see RequestRecord.reasoning_effort_update.
         input_protocol:
           $ref: ./protocol-capabilities.schema.json#/$defs/ProtocolId
         service_id:
