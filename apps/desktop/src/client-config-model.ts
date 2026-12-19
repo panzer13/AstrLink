@@ -1,27 +1,12 @@
+import { tokenClientIds } from "./client-catalog";
 import type { CodexModelReasoning } from "./mygo";
+import type { ModelRedirect } from "./failure-policy-model";
+import { serviceBuiltinRedirects, type ServiceKind } from "./service-model";
 /**
  * A client id from the host's catalog, such as `claude` or `workbuddy`. The
  * host lists which clients exist; the UI keys icons and copy by id.
  */
 export type ClientConfigClient = string;
-
-/**
- * The six clients AstrLink wrote first. They keep their own settings (Claude
- * Code's tiers, Codex's reasoning effort, Pi's limits) and manual snippets.
- */
-export const clientConfigClients = [
-  "claude",
-  "codex",
-  "gemini",
-  "opencode",
-  "openclaw",
-  "pi",
-] as const;
-export type BuiltinClient = (typeof clientConfigClients)[number];
-
-export function isBuiltinClient(client: string): client is BuiltinClient {
-  return (clientConfigClients as readonly string[]).includes(client);
-}
 
 /** How AstrLink reaches a client. */
 export const clientKinds = [
@@ -135,9 +120,11 @@ export interface ClientConfigModels {
   reasoningEffort?: string;
   /** The models a list client switches between. */
   models?: string[];
+  /** The gateway protocol inherited by Pi models without an override. */
+  defaultProtocol?: string;
   /**
    * Per model id, the protocol to write it with, for a client that takes
-   * several. A model left out uses the client's first protocol.
+   * several. A model left out uses the default protocol.
    */
   modelProtocols?: Record<string, string>;
   /**
@@ -166,17 +153,28 @@ const claudeFields = [
   "subagentModel",
 ] as const satisfies readonly (keyof ClientConfigModels)[];
 
-const builtinModelFields: Record<
-  BuiltinClient,
-  readonly (keyof ClientConfigModels)[]
-> = {
+const builtinModelFields = {
   claude: claudeFields,
   codex: ["model", "models", "reasoningEffort"],
   gemini: ["model"],
   opencode: ["model", "models"],
   openclaw: ["model", "models"],
-  pi: ["model", "models", "contextWindow", "maxTokens"],
-};
+  pi: [
+    "model",
+    "models",
+    "contextWindow",
+    "maxTokens",
+    "defaultProtocol",
+    "modelProtocols",
+  ],
+} satisfies Record<string, readonly (keyof ClientConfigModels)[]>;
+
+/** Clients with custom model fields and manual snippets, in token catalog order. */
+export type BuiltinClient = keyof typeof builtinModelFields;
+export function isBuiltinClient(client: string): client is BuiltinClient {
+  return Object.hasOwn(builtinModelFields, client);
+}
+export const clientConfigClients = tokenClientIds.filter(isBuiltinClient);
 
 /** The model fields a client's config holds. */
 export function clientModelFields(
@@ -546,6 +544,12 @@ function parseModels(
 ): CurrentModels {
   const fields: readonly string[] = clientModelFields(entry);
   const models: CurrentModels = {};
+  const protocolAt = (value: unknown, at: string) => {
+    const protocol = lineAt(value, at, 64);
+    if (!entry.protocols.includes(protocol))
+      invalid(at, "unsupported protocol");
+    return protocol;
+  };
   for (const [key, item] of Object.entries(objectAt(value, path))) {
     const at = `${path}.${key}`;
     if (!fields.includes(key)) invalid(at, "unexpected field");
@@ -553,9 +557,23 @@ function parseModels(
       models[key] = countAt(item, at, 1, maxPiLimit);
     } else if (key === "models") {
       const list = arrayAt(item, at);
-      if (list.length > maxListModels) invalid(at, "too many models");
+      // Older Pi writes could append a separate default to a full list.
+      const maxOnDisk = entry.id === "pi" ? maxListModels + 1 : maxListModels;
+      if (list.length > maxOnDisk) invalid(at, "too many models");
       models.models = list.map((model, index) =>
         lineAt(model, `${at}[${index}]`, 256),
+      );
+    } else if (key === "defaultProtocol") {
+      models.defaultProtocol = protocolAt(item, at);
+    } else if (key === "modelProtocols") {
+      const entries = Object.entries(objectAt(item, at));
+      if (entries.length > maxListModels + 1)
+        invalid(at, "too many model protocols");
+      models.modelProtocols = Object.fromEntries(
+        entries.map(([id, protocol]) => [
+          lineAt(id, at, 256),
+          protocolAt(protocol, at),
+        ]),
       );
     } else if (key === "reasoningEffort") {
       const effort = lineAt(item, at, 32);
@@ -981,8 +999,10 @@ export function parseClientProxyCheck(value: unknown): ClientProxyCheck {
 
 /** The part of a service the model catalog needs. */
 export interface CatalogService {
+  kind?: ServiceKind;
   enabled: boolean;
   models: readonly string[];
+  model_redirects?: readonly ModelRedirect[];
   subscription?: { status: string } | null;
 }
 
@@ -994,22 +1014,97 @@ export function serviceUsable(service: CatalogService): boolean {
   );
 }
 
+function providerRedirects(service: CatalogService): readonly ModelRedirect[] {
+  const stored = service.model_redirects ?? [];
+  const defaults = service.kind && serviceBuiltinRedirects(service.kind);
+  if (!defaults?.length) return stored;
+  return [
+    ...stored,
+    ...defaults
+      .filter((rule) => !stored.some((override) => override.from === rule.from))
+      .map((rule) => ({
+        from: rule.from,
+        to: rule.defaultTo,
+        enabled: !!rule.defaultEnabled,
+      })),
+  ];
+}
+
+function undatedClaudeModel(model: string): string {
+  return model.startsWith("claude-") ? model.replace(/-\d{8}$/, "") : model;
+}
+
+function resolveProviderModel(
+  model: string,
+  listed: (id: string) => boolean,
+  alias: (id: string) => string | undefined,
+): string | undefined {
+  const target = alias(model);
+  if (target) return target;
+  if (listed(model)) return model;
+  const undated = undatedClaudeModel(model);
+  return undated !== model ? alias(undated) : undefined;
+}
+
+/** The upstream ID selected by Core's Service.UpstreamModelFor. */
+export function providerModel(
+  service: CatalogService,
+  model: string,
+): string | undefined {
+  const rules = providerRedirects(service);
+  const redirected = (id: string) => {
+    const rule = rules.find((rule) => rule.enabled && rule.from === id);
+    return rule && service.models.includes(rule.to) ? rule.to : undefined;
+  };
+  return resolveProviderModel(
+    model,
+    (id) => service.models.includes(id),
+    redirected,
+  );
+}
+
 /**
  * The models the gateway serves now: those of usable services, and enabled
  * redirect sources whose target one of them serves.
  */
-export function availableModels(
-  services: readonly CatalogService[],
-  redirects: readonly { from: string; to: string; enabled: boolean }[],
+export function availableModels<S extends CatalogService>(
+  services: readonly S[],
+  redirects: readonly ModelRedirect[],
+  accepts: (service: S, name: string, upstream: string) => boolean = () => true,
 ): Set<string> {
-  const served = new Set(
-    services.filter(serviceUsable).flatMap((service) => service.models),
-  );
-  const available = new Set(served);
-  for (const redirect of redirects) {
-    if (redirect.enabled && served.has(redirect.to)) {
-      available.add(redirect.from);
+  const available = new Set<string>();
+  const providers = services.filter(serviceUsable).map((service) => {
+    const listed = new Set(service.models);
+    const aliases = new Map<string, string>();
+    for (const rule of providerRedirects(service)) {
+      if (rule.enabled && listed.has(rule.to)) aliases.set(rule.from, rule.to);
     }
+    return { service, listed, aliases };
+  });
+  // Keep listed models in provider order, followed by the extra public names.
+  for (const { service, listed, aliases } of providers) {
+    for (const name of listed) {
+      if (accepts(service, name, aliases.get(name) ?? name))
+        available.add(name);
+    }
+  }
+  for (const { service, aliases } of providers) {
+    for (const [name, target] of aliases) {
+      if (accepts(service, name, target)) available.add(name);
+    }
+  }
+  for (const { from, to, enabled } of redirects) {
+    if (!enabled) continue;
+    const reachable = providers.some(({ service, listed, aliases }) => {
+      const target = resolveProviderModel(
+        to,
+        (id) => listed.has(id),
+        (id) => aliases.get(id),
+      );
+      return target !== undefined && accepts(service, from, target);
+    });
+    if (reachable) available.add(from);
+    else available.delete(from);
   }
   return available;
 }

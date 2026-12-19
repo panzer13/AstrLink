@@ -15,6 +15,7 @@ import {
   type RequestRecord,
   type RequestStatus,
 } from "./request-record-model";
+import { formatKeyAttribution } from "./service-key-pool-model";
 
 export type TrajectoryLane = "client" | "gateway" | "upstream";
 export type TrajectoryChip =
@@ -130,6 +131,16 @@ const naturalPlaceholderPatterns: ReadonlyArray<[PrivacyKind, RegExp]> = [
   ["ip_address", /\b(?:203\.0\.113|192\.0\.2|198\.51\.100)\.\d{1,3}\b/g],
   ["ip_address", /\b2001:db8::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*\b/gi],
 ];
+
+// A superset of every pattern above: each of their matches contains one of
+// these fragments, so text without any cannot hold a placeholder.
+const privacyPlaceholderHint =
+  /<(?:PRIVATE_|SECRET)|private\.invalid|555-555-01|4000 ?0000 ?0000|XX00REDACTED|203\.0\.113\.|192\.0\.2\.|198\.51\.100\.|2001:db8::/i;
+
+/** False only when `text` certainly holds no privacy placeholder. */
+export function mayHoldPrivacyPlaceholder(text: string): boolean {
+  return privacyPlaceholderHint.test(text);
+}
 
 const privacyTokenKinds: Array<[string, PrivacyKind]> = [
   ["ACCOUNT_NUMBER", "account"],
@@ -457,6 +468,9 @@ export function policyDecision(
 
 export function splitPrivacyHighlights(text: string): PrivacyHighlightSpan[] {
   if (!text) return [];
+  // Nearly every string in a body holds no stand-in; one scan rules them out
+  // before the per-kind patterns each walk the text.
+  if (!mayHoldPrivacyPlaceholder(text)) return [{ text }];
   const marks: Array<{ start: number; end: number; kind: string }> = [];
   for (const match of text.matchAll(privacyPlaceholderPattern)) {
     const start = match.index ?? 0;
@@ -492,7 +506,7 @@ export function splitPrivacyHighlights(text: string): PrivacyHighlightSpan[] {
 }
 
 export function extractPrivacyHits(text: string): PrivacyHitGroup[] {
-  if (!text) return [];
+  if (!text || !mayHoldPrivacyPlaceholder(text)) return [];
   const grouped = new Map<string, Set<string>>();
   const record = (kind: string, placeholder: string) => {
     const seen = grouped.get(kind) ?? new Set<string>();
@@ -561,6 +575,8 @@ export interface TrajectoryRow {
   /** Set on PLUGIN rows: the plugin's key and its name for the event. */
   plugin?: string;
   title?: string;
+  /** Non-secret pool key attribution on multi-key upstream/route attempts. */
+  serviceKey?: string;
 }
 
 export const TIMELINE_GAP_COLLAPSE_MS = 2000;
@@ -1191,7 +1207,17 @@ function rowFromEvent(
       : null;
   const policy =
     event.kind === "privacy" ? parsePolicySummary(event.summary) : null;
-  const summary = rowSummary(event, compression, policy);
+  const serviceKey =
+    event.kind === "upstream" || event.kind === "routed"
+      ? formatKeyAttribution(record.recovery)
+      : null;
+  const baseSummary = rowSummary(event, compression, policy);
+  const summary =
+    event.kind === "upstream" && serviceKey && !baseSummary.includes(serviceKey)
+      ? baseSummary
+        ? `${serviceKey} · ${baseSummary}`
+        : serviceKey
+      : baseSummary;
   return {
     id: `${record.id}:${event.kind}:${event.started_at}:${event.attempt_index}`,
     requestId: record.id,
@@ -1213,6 +1239,7 @@ function rowFromEvent(
       ? { plugin: event.plugin }
       : {}),
     ...(event.kind === "plugin" && event.title ? { title: event.title } : {}),
+    ...(serviceKey ? { serviceKey } : {}),
   };
 }
 

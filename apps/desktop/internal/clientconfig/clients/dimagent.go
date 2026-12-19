@@ -16,7 +16,7 @@ import (
 // one JSON document (see dimAgentStore) and writes one provider per
 // protocol.
 
-var DimAgent = cc.New(dimAgent{})
+var DimAgent = cc.Register(dimAgent{})
 
 type dimAgent struct{}
 
@@ -44,8 +44,7 @@ func dimAgentAddress(protocol, origin string) string {
 	return origin + "/v1"
 }
 
-func (dimAgent) ID() string   { return "dimagent" }
-func (dimAgent) Name() string { return "DimAgent" }
+func (dimAgent) ID() string { return "dimagent" }
 func (dimAgent) Protocols() []string {
 	return []string{"openai.chat", "openai.responses", "anthropic.messages", "google.generate_content"}
 }
@@ -147,11 +146,20 @@ func (dimAgent) DesiredKeys(connection *cc.Connection, details cc.Catalog) []cc.
 			if detail.MaxTokens != nil {
 				output = *detail.MaxTokens
 			}
+			vision := slices.Contains(detail.Input, "image")
+			audio := slices.Contains(detail.Input, "audio")
+			modalities := []any{"text"}
+			if vision {
+				modalities = append(modalities, "image")
+			}
+			if audio {
+				modalities = append(modalities, "audio")
+			}
 			entries = append(entries, map[string]any{
 				"modelId": model, "displayName": model, "status": "active",
 				"capabilities": map[string]any{
-					"modalities": []any{"text"}, "toolCalling": true, "streaming": true,
-					"structuredOutput": true, "vision": false, "audio": false,
+					"modalities": modalities, "toolCalling": true, "streaming": true,
+					"structuredOutput": true, "vision": vision, "audio": audio,
 					"reasoning":       detail.HasReasoning,
 					"contextWindow":   number(context),
 					"maxOutputTokens": number(output),

@@ -71,6 +71,9 @@ type Request struct {
 	// thread is the agent thread the client says sent the request; it
 	// links a subagent's conversation to the one that started it.
 	thread agentThread
+	// clientHost names the orchestrator (T3 Code or Paseo) that launched the
+	// inbound client, when headers, instructions, or MCP tools reveal it.
+	clientHost contract.ClientHost
 	// sentBodyHeaders are the Content-Encoding and Content-Length the client
 	// sent with a body ingress decoded on arrival; the record keeps them.
 	sentBodyHeaders http.Header
@@ -214,6 +217,7 @@ func classify(request *http.Request, maxBodyBytes int64) (Request, error) {
 	}
 	// Read the caller's identity before subscription forwarding scopes it
 	// to an upstream account.
+	result.clientHost = detectClientHost(request.Header, result.Protocol, metadata.fields)
 	attachAgentThread(&result, request.Header, metadata.fields)
 	if result.Protocol == contract.ProtocolAnthropicMessages {
 		userID := ojson.GetBytes(metadata.fields["metadata"], "user_id")
@@ -231,7 +235,7 @@ func attachAgentThread(result *Request, header http.Header, fields map[string]js
 	if _, ok := convoProtocol(result.Protocol); !ok || fields == nil {
 		return
 	}
-	result.thread = readAgentThread(header, result.Protocol, detectClientType(header), fields, result.Conversation)
+	result.thread = readAgentThread(header, result.Protocol, detectClientType(header), result.clientHost, fields, result.Conversation)
 	if result.thread.cursor != "" {
 		result.Conversation.SessionCursor = result.thread.cursor
 		result.ConversationID = result.thread.cursor
@@ -301,6 +305,12 @@ func inspectConversationBestEffort(result *Request, request *http.Request, maxBo
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return raw, nil
+	}
+	if result.Protocol == contract.ProtocolGoogleGenerateContent && result.Streaming {
+		// This body can be forwarded once, without a GetBody factory.
+		if replay, ok := request.Body.(*replayReadCloser); ok {
+			replay.geminiValidated = geminiToolConfigValidated(ojson.ParseBytes(fields["toolConfig"])) || geminiToolConfigValidated(ojson.ParseBytes(fields["tool_config"]))
+		}
 	}
 	result.ReasoningEffort = extractReasoningEffort(result.Protocol, fields)
 	result.ReasoningUpdate = extractReasoningUpdate(result.Protocol, fields)
@@ -448,11 +458,12 @@ func conversationCursor(summary convo.RequestSummary, previousResponseID string)
 }
 
 type replayReadCloser struct {
-	mu        sync.Mutex
-	reader    io.Reader
-	closer    io.Closer
-	closeOnce sync.Once
-	closeErr  error
+	geminiValidated bool
+	mu              sync.Mutex
+	reader          io.Reader
+	closer          io.Closer
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 func (body *replayReadCloser) Read(buffer []byte) (int, error) {

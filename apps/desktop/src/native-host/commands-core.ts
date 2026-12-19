@@ -80,6 +80,8 @@ export const coreCommands = {
     Services.logoutService(a.serviceId),
   clear_service_risk: (a: { serviceId: string }) =>
     Services.clearServiceRisk(a.serviceId),
+  clear_service_key_risk: (a: { serviceId: string; keyId: string }) =>
+    Services.clearServiceKeyRisk(a.serviceId, a.keyId),
   list_service_risk_events: (a: { serviceId: string; limit?: number | null }) =>
     Services.listServiceRiskEvents(a.serviceId, a.limit ?? null),
 
@@ -176,6 +178,8 @@ export const coreCommands = {
 
   get_usage_summary: (a: SummaryArgs) =>
     Usage.getUsageSummary(a.from, a.to, a.timeZone, a.bucket),
+  get_model_stats: (a: ModelStatsArgs) =>
+    Usage.getModelStats(a.model, a.from, a.to, a.timeZone, a.bucket),
   get_privacy_summary: (a: SummaryArgs) =>
     Usage.getPrivacySummary(a.from, a.to, a.timeZone, a.bucket),
   get_image_compression_totals: () => Usage.getImageCompressionTotals(),
@@ -224,4 +228,8 @@ interface SummaryArgs {
   to: string;
   timeZone: string;
   bucket: string;
+}
+
+interface ModelStatsArgs extends SummaryArgs {
+  model: string;
 }

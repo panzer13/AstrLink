@@ -17,9 +17,14 @@ func TestDetectClientType(t *testing.T) {
 		want                        contract.ClientType
 	}{
 		{name: "Codex CLI", ua: "codex_cli_rs/0.144.0 (Mac OS; arm64)", want: contract.ClientCodex},
+		{name: "Codex via T3 Code app-server", ua: "T3 Code/0.177.3 (Mac OS 27.2.0; arm64) WarpTerminal/v0.1 (T3 Code; 0.1.0)", originator: "T3 Code", want: contract.ClientCodex},
+		{name: "Codex via T3 Code exec", ua: "T3 Code/0.177.3 (Mac OS 27.2.0; arm64) (codex_exec; 0.177.3)", originator: "T3 Code", want: contract.ClientCodex},
+		{name: "Codex via T3 Code header fallback", ua: "T3 Code/0.177.3 (Mac OS 27.2.0; arm64)", extraHeader: "X-Codex-Turn-Metadata", extraValue: "{}", want: contract.ClientCodex},
+		{name: "T3 Code title alone stays unknown", ua: "openai-python/2.0", title: "T3 Code", want: contract.ClientUnknown},
 		{name: "Codex desktop", ua: "codex_app/2026.925", want: contract.ClientCodex},
 		{name: "Codex originator", ua: "openai-python/2.0", originator: "codex_vscode", want: contract.ClientCodex},
 		{name: "Claude Code", ua: "claude-cli/2.1.2 (external, cli)", want: contract.ClientClaudeCode},
+		{name: "Claude Code via T3 Code", ua: "claude-cli/2.1.346 (external, t3-code)", want: contract.ClientClaudeCode},
 		{name: "Cursor", ua: "Mozilla/5.0 Cursor/1.0.0", want: contract.ClientCursor},
 		{name: "Grok shell", ua: "grok-shell/1.0.45", want: contract.ClientGrokCLI},
 		{name: "Grok in Lody", ua: "lody/1.0.45 grok-shell/1.0.40", want: contract.ClientGrokCLI},
@@ -78,6 +83,12 @@ func TestDetectClientType(t *testing.T) {
 		{name: "product beats Goose header", ua: "opencode/1.0.0", extraHeader: "Agent-Session-Id", extraValue: "20261103_1", want: contract.ClientOpenCode},
 		{name: "empty Goose header", extraHeader: "Agent-Session-Id", extraValue: " ", want: contract.ClientUnknown},
 		{name: "Cherry Studio", ua: "ai-sdk/openai-compatible/1.0.0", title: "Cherry Studio", want: contract.ClientCherryStudio},
+		{name: "oi", ua: "oi/0.1.22", want: contract.ClientOi},
+		{name: "oi unversioned", ua: "oi", want: contract.ClientOi},
+		{name: "oi originator", ua: "OpenAI/JS 5.0.0", originator: "oi", want: contract.ClientOi},
+		{name: "oi title", ua: "OpenAI/JS 5.0.0", title: "oi", want: contract.ClientOi},
+		{name: "oi Grok subscription", ua: "oi/0.1.22", extraHeader: "X-XAI-Token-Auth", extraValue: "xai-grok-cli", want: contract.ClientOi},
+		{name: "oi OpenCode session", ua: "oi/0.1.22", extraHeader: "x-opencode-session", extraValue: "ses_123", want: contract.ClientOi},
 		{name: "Pi application beats provider identity", ua: "codex_cli_rs/0.144.0", originator: "codex_cli_rs", title: "pi", want: contract.ClientPi},
 		{name: "application beats provider identity", ua: "claude-cli/2.1.2", originator: "codex_cli_rs", title: "OpenCode", want: contract.ClientOpenCode},
 		{name: "case and whitespace", ua: "  CODEX-TUI/0.1.0  ", want: contract.ClientCodex},
@@ -95,6 +106,10 @@ func TestDetectClientType(t *testing.T) {
 		{name: "Pi substring is not a product", ua: "raspberrypi/1.0", want: contract.ClientUnknown},
 		{name: "Pi prefix is not a product", ua: "pi-hole/1.0", want: contract.ClientUnknown},
 		{name: "Pi URL is not a product", ua: "https://pi.dev", want: contract.ClientUnknown},
+		{name: "oi substring is not a product", ua: "not-oi/1.0", want: contract.ClientUnknown},
+		{name: "oi prefix is not a product", ua: "oil/1.0", want: contract.ClientUnknown},
+		{name: "oi web fetcher is not a product", ua: "Mozilla/5.0 (compatible; oi-agent; +https://github.com/egoist/oi)", want: contract.ClientUnknown},
+		{name: "oi URL is not a product", ua: "https://oi.egoist.dev", want: contract.ClientUnknown},
 		{name: "URL is not a product", ua: "https://example.com/codex", want: contract.ClientUnknown},
 		{name: "invalid header", ua: "codex\n", want: contract.ClientUnknown},
 		{name: "bounded header", ua: "codex/" + strings.Repeat("x", 1024), want: contract.ClientUnknown},
@@ -126,6 +141,7 @@ func TestClientTypeSurvivesUpstreamIdentityAndRetry(t *testing.T) {
 		{ua: "Cursor/1.0.0", want: contract.ClientCursor},
 		{ua: "pi (darwin 25.0.0; arm64)", want: contract.ClientPi},
 		{ua: "DimAgent", want: contract.ClientDimAgent},
+		{ua: "oi/0.1.22", want: contract.ClientOi},
 	} {
 		t.Run(string(test.want), func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
@@ -160,5 +176,30 @@ func TestClientTypeRecordedOnBoundaryFailure(t *testing.T) {
 	}
 	if got := latestRoot(t, harness.store).ClientType; got != contract.ClientClaudeCode {
 		t.Fatalf("boundary failure client = %q", got)
+	}
+}
+
+func TestDetectClientHostFromHeaders(t *testing.T) {
+	for _, test := range []struct {
+		name, ua, originator string
+		want                 contract.ClientHost
+	}{
+		{name: "Codex via T3 Code", ua: "T3 Code/0.177.3 (Mac OS 27.2.0; arm64) (T3 Code; 0.1.0)", originator: "T3 Code", want: contract.ClientHostT3Code},
+		{name: "Codex T3 Code UA only", ua: "T3 Code/0.177.3 (Mac OS 27.2.0; arm64)", want: contract.ClientHostT3Code},
+		{name: "Claude Code via T3 Code", ua: "claude-cli/2.1.346 (external, t3-code)", want: contract.ClientHostT3Code},
+		{name: "Claude Code via T3 Code with sdk suffix", ua: "claude-cli/2.1.346 (external, t3-code, agent-sdk/0.3.326)", want: contract.ClientHostT3Code},
+		{name: "Claude Code CLI", ua: "claude-cli/2.1.346 (external, cli)", want: ""},
+		{name: "Claude Code SDK", ua: "claude-cli/2.1.346 (external, sdk-ts)", want: ""},
+		{name: "Non-Claude UA with t3-code", ua: "not-claude-cli/1.0 (external, t3-code)", want: ""},
+		{name: "Codex CLI", ua: "codex_cli_rs/0.177.3 (Mac OS 27.2.0; arm64)", originator: "codex_cli_rs", want: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			headers := make(http.Header)
+			headers.Set("User-Agent", test.ua)
+			headers.Set("Originator", test.originator)
+			if got := detectClientHostFromHeaders(headers); got != test.want {
+				t.Fatalf("host = %q, want %q", got, test.want)
+			}
+		})
 	}
 }

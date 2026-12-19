@@ -8,6 +8,7 @@ import {
   type ProxyDraft,
 } from "./service-proxy-model";
 import { isWebEdition } from "./edition";
+import { ServiceKeysEditor } from "./ServiceKeysEditor";
 import { ServiceTerminalDialog } from "./ServiceTerminalDialog";
 import { ServiceTestDialog } from "./ServiceTestDialog";
 import { PricingWorkspace } from "./PricingWorkspace";
@@ -23,6 +24,7 @@ import {
   type ServiceCardActions,
 } from "./ServicePackageGrid";
 import { useQuotaEstimates } from "./use-quota-estimates";
+import { useCooldownClock } from "./use-cooldown-clock";
 import { useServicePackages } from "./use-service-packages";
 import {
   cardEnabled,
@@ -46,6 +48,7 @@ import {
 } from "./failure-policy-model";
 import { ModelRedirectEditor } from "./components/ModelRedirectEditor";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ClipboardEvent as ReactClipboardEvent } from "react";
 import {
   BadgeAlert,
   Boxes,
@@ -116,6 +119,7 @@ import { cn } from "@/lib/utils";
 import {
   beginServiceAuthorization,
   cancelServiceAuthorization,
+  clearServiceKeyRisk,
   clearServiceRisk,
   completeServiceAuthorization,
   createService,
@@ -167,6 +171,13 @@ import {
 import { decodeModelEditorValue, encodeModelEditorValue } from "./model-editor";
 import { modelDiscoveryFailureReason } from "./model-discovery-error";
 import { filterModels } from "./model-groups";
+import {
+  newAPIChannelConnectionFilledFields,
+  nextNameForNewAPIChannelConnection,
+  parseNewAPIChannelConnection,
+  type NewAPIChannelConnection,
+  type NewAPIChannelConnectionErrorReason,
+} from "./newapi-connection-model";
 import { PluginSlot } from "./plugin-ui";
 import { PluginLoginField } from "./PluginLogin";
 import { PluginProviderStateField } from "./PluginProviderState";
@@ -179,6 +190,20 @@ import {
   ServiceModelsEditor,
   type UpstreamModelSnapshot,
 } from "./ServiceModelsEditor";
+import {
+  createDraftKeyClientID,
+  draftKeysFromService,
+  effectiveKeyStrategy,
+  hasServiceKeyPool,
+  isMultiLineKeyPaste,
+  keyDisplayLabel,
+  MAX_SERVICE_KEYS,
+  parseBatchKeysInput,
+  serviceKeyInputsFromDraft,
+  supportsMultiKeyPool,
+  validateDraftKeys,
+  type DraftServiceKey,
+} from "./service-key-pool-model";
 import {
   activeServiceRisk,
   validVertexConnection,
@@ -205,6 +230,7 @@ import {
   subscriptionKindProviders,
   subscriptionNativeCapabilities,
   type HTTPServiceKind,
+  type KeyRotationStrategy,
   type ModelDiscoveryProtocol,
   type ModelProtocol,
   type Service,
@@ -276,7 +302,13 @@ export function pluginProviderChoices(
 export type ServiceManagerView =
   | { kind: "list" }
   /** The provider type is picked in a dialog before the editor opens. */
-  | { kind: "create"; serviceKind: ServiceKind; plugin?: PluginProviderChoice }
+  | {
+      kind: "create";
+      serviceKind: ServiceKind;
+      plugin?: PluginProviderChoice;
+      /** Pre-filled from a pasted New API channel connection payload. */
+      initialConnection?: NewAPIChannelConnection;
+    }
   | {
       kind: "edit";
       serviceId: string;
@@ -335,6 +367,9 @@ type Draft = {
   headerName: string;
   secret: string;
   removeCredential: boolean;
+  keyPoolEnabled: boolean;
+  keyStrategy: KeyRotationStrategy;
+  keys: DraftServiceKey[];
   models: string[];
   /** This provider's own redirect rules. */
   modelRedirects: ModelRedirect[];
@@ -436,6 +471,91 @@ function pluginChoiceValue(choice: PluginProviderChoice): string {
   return `plugin:${choice.plugin}/${choice.provider.id}`;
 }
 
+function newAPIConnectionFillNotice(
+  connection: NewAPIChannelConnection,
+): string {
+  const filled = newAPIChannelConnectionFilledFields(connection);
+  if (filled === "both") return i18n.t("services.newapiQuickFillFilledBoth");
+  return filled === "url"
+    ? i18n.t("services.newapiQuickFillFilledUrl")
+    : i18n.t("services.newapiQuickFillFilledKey");
+}
+
+function newAPIConnectionErrorNotice(
+  reason: NewAPIChannelConnectionErrorReason,
+): string {
+  if (reason === "invalid_url") {
+    return i18n.t("services.newapiQuickFillInvalidUrl");
+  }
+  if (reason === "invalid_key") {
+    return i18n.t("services.newapiQuickFillInvalidKey");
+  }
+  if (reason === "too_long") {
+    return i18n.t("services.newapiQuickFillTooLong");
+  }
+  return i18n.t("services.newapiQuickFillEmpty");
+}
+
+function isEditablePasteTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
+  return Boolean(
+    target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+    ),
+  );
+}
+
+function hasOpenModalDialog(): boolean {
+  return (
+    document.querySelector(
+      '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [role="alertdialog"]',
+    ) !== null
+  );
+}
+
+function applyNewAPIConnectionToDraft(
+  current: Draft,
+  connection: NewAPIChannelConnection,
+  options: { allowAutoName: boolean },
+): Draft {
+  const defaultName = isSubscriptionKind(current.kind)
+    ? ""
+    : httpServicePreset(current.kind as HTTPServicePresetID).defaultName;
+  return {
+    ...current,
+    name: nextNameForNewAPIChannelConnection({
+      allowAutoName: options.allowAutoName,
+      connection,
+      currentBaseURL: current.baseURL,
+      currentName: current.name,
+      defaultName,
+    }),
+    ...(connection.url ? { baseURL: connection.url } : {}),
+    ...(connection.key
+      ? current.keyPoolEnabled
+        ? {
+            keys: current.keys.some(
+              (item) => item.secret.trim() === connection.key,
+            )
+              ? current.keys
+              : current.keys.length < MAX_SERVICE_KEYS
+                ? [
+                    ...current.keys,
+                    {
+                      clientKey: createDraftKeyClientID(),
+                      label: "",
+                      enabled: true,
+                      secret: connection.key,
+                    },
+                  ]
+                : current.keys,
+          }
+        : { secret: connection.key, removeCredential: false }
+      : {}),
+  };
+}
+
 /** Asks for the provider type before the add-provider editor opens. */
 export function ServiceKindPickerDialog({
   onLocalImport,
@@ -447,7 +567,11 @@ export function ServiceKindPickerDialog({
   onLocalImport?: () => void;
   onOpenChange: (open: boolean) => void;
   /** plugin is set for a provider a plugin adapts. */
-  onSelect: (kind: ServiceKind, plugin?: PluginProviderChoice) => void;
+  onSelect: (
+    kind: ServiceKind,
+    plugin?: PluginProviderChoice,
+    initialConnection?: NewAPIChannelConnection,
+  ) => void;
   open: boolean;
 }) {
   const t = useT();
@@ -469,6 +593,26 @@ export function ServiceKindPickerDialog({
       current = false;
     };
   }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const onPaste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || isEditablePasteTarget(event.target)) return;
+      const parsed = parseNewAPIChannelConnection(
+        event.clipboardData?.getData("text") ?? "",
+      );
+      if (!parsed.matched) return;
+      event.preventDefault();
+      if (!parsed.ok) {
+        notify.error(newAPIConnectionErrorNotice(parsed.reason));
+        return;
+      }
+      onOpenChange(false);
+      onSelect("newapi", undefined, parsed.connection);
+      notify.success(newAPIConnectionFillNotice(parsed.connection));
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [onOpenChange, onSelect, open]);
   const groups: DialogPickerGroup<string>[] = serviceKindPickerGroups();
   if (choices.length > 0)
     groups.push({
@@ -570,6 +714,9 @@ function pluginProviderDraft(
     headerName: provider.auth.header_name ?? "",
     secret: "",
     removeCredential: false,
+    keyPoolEnabled: false,
+    keyStrategy: "priority",
+    keys: [],
     proxy: proxyDraft(),
     models: [...(provider.models ?? [])],
     modelRedirects: [],
@@ -781,7 +928,9 @@ function modelDiscoveryKey(draft: Draft): string {
     draft.kind,
     draft.baseURL.trim(),
     authForDraft(draft),
-    draft.secret,
+    draft.keyPoolEnabled ? null : draft.secret,
+    draft.keyPoolEnabled ? draft.keyStrategy : null,
+    draft.keyPoolEnabled ? serviceKeyInputsFromDraft(draft.keys) : null,
     draft.removeCredential,
     draft.proxy,
     draft.modelListPath,
@@ -842,7 +991,14 @@ async function fetchUpstreamModels(
     base_url: draft.baseURL.trim(),
     ...vertexForDraft(draft),
     auth: authForDraft(draft),
-    ...(draft.secret.trim() ? { credential: { secret: draft.secret } } : {}),
+    ...(draft.keyPoolEnabled
+      ? {
+          key_strategy: draft.keyStrategy,
+          keys: serviceKeyInputsFromDraft(draft.keys),
+        }
+      : draft.secret.trim()
+        ? { credential: { secret: draft.secret } }
+        : {}),
   };
   if (draft.kind === "custom" && draft.modelListPath.trim() !== "") {
     try {
@@ -958,6 +1114,9 @@ function draftForKind(
       headerName: "",
       secret: "",
       removeCredential: false,
+      keyPoolEnabled: false,
+      keyStrategy: "priority",
+      keys: [],
       proxy: proxyDraft(),
       models: [],
       modelRedirects: [],
@@ -988,6 +1147,9 @@ function draftForKind(
     headerName: preset.headerName,
     secret: "",
     removeCredential: false,
+    keyPoolEnabled: false,
+    keyStrategy: "priority",
+    keys: [],
     proxy: proxyDraft(),
     models: [...(preset.models ?? [])],
     modelRedirects: [],
@@ -1025,6 +1187,7 @@ function draftFromRecord(record: ServiceRecord): Draft {
     };
   }
   if (!service.http) throw new Error(i18n.t("services.missingHttp"));
+  const hasPool = hasServiceKeyPool(service);
   return {
     kind: service.kind,
     name: service.name,
@@ -1038,6 +1201,9 @@ function draftFromRecord(record: ServiceRecord): Draft {
     headerName: service.http.auth.header_name ?? "",
     secret: "",
     removeCredential: false,
+    keyPoolEnabled: hasPool,
+    keyStrategy: effectiveKeyStrategy(service.http.key_strategy),
+    keys: hasPool ? draftKeysFromService(service) : [],
     models: [...service.models],
     modelRedirects: (service.model_redirects ?? []).map((redirect) => ({
       ...redirect,
@@ -1110,7 +1276,17 @@ function modelProtocolCreateFields(
 }
 
 function draftSignature(draft: Draft): string {
-  return JSON.stringify(draft);
+  return JSON.stringify({
+    ...draft,
+    keys: draft.keys.map((item) => ({
+      id: item.id ?? null,
+      label: item.label,
+      enabled: item.enabled,
+      secret: item.secret,
+      keepSingleCredential: Boolean(item.keepSingleCredential),
+      clearRisk: Boolean(item.clearRisk),
+    })),
+  });
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -1139,7 +1315,10 @@ function vertexForDraft(draft: Draft) {
 function vertexDraftIssue(draft: Draft): string | null {
   if (draft.kind !== "vertex") return null;
   if (draft.authScheme === "google_api_key") {
-    return draft.secret.trim().startsWith("{")
+    const candidates = draft.keyPoolEnabled
+      ? draft.keys.map((item) => item.secret.trim())
+      : [draft.secret.trim()];
+    return candidates.some((value) => value.startsWith("{"))
       ? i18n.t("services.vertexUseServiceAccount")
       : null;
   }
@@ -1216,20 +1395,28 @@ function validateDraft(
   if (draft.authScheme === "custom_header" && draft.headerName.trim() === "") {
     return i18n.t("services.headerRequired");
   }
-  const hasStoredCredential = Boolean(
-    editing?.service.http?.credential_ref &&
-      editing.service.http.auth.scheme === draft.authScheme,
-  );
-  if (
-    draft.authScheme !== "none" &&
-    draft.secret.trim() === "" &&
-    !hasStoredCredential
-  ) {
-    return i18n.t(
-      draft.kind === "vertex"
-        ? "services.vertexInvalidCredential"
-        : "services.keyRequired",
+  if (draft.keyPoolEnabled) {
+    if (!supportsMultiKeyPool(draft.kind, draft.authScheme)) {
+      return i18n.t("services.keyPool.validation.unsupported");
+    }
+    const keysIssue = validateDraftKeys(draft.keys);
+    if (keysIssue) return keysIssue;
+  } else {
+    const hasStoredCredential = Boolean(
+      editing?.service.http?.credential_ref &&
+        editing.service.http.auth.scheme === draft.authScheme,
     );
+    if (
+      draft.authScheme !== "none" &&
+      draft.secret.trim() === "" &&
+      !hasStoredCredential
+    ) {
+      return i18n.t(
+        draft.kind === "vertex"
+          ? "services.vertexInvalidCredential"
+          : "services.keyRequired",
+      );
+    }
   }
   if (draft.capabilities.length === 0) {
     return i18n.t("services.capabilityRequired");
@@ -1587,6 +1774,24 @@ export function ServiceManager({
   );
   const pendingUsageIDs = useRef(new Set<string>());
   const [testingService, setTestingService] = useState<Service | null>(null);
+  const [testingKeyID, setTestingKeyID] = useState<string | null>(null);
+  const [clearingKeyID, setClearingKeyID] = useState<string | null>(null);
+  const [focusKeyToken, setFocusKeyToken] = useState(0);
+  const pendingAddKeyServiceID = useRef<string | null>(null);
+  const activeCooldownUntils = useMemo(
+    () =>
+      view.kind === "list"
+        ? services.flatMap((service) =>
+            (service.http?.keys ?? []).map((key) => key.cooldown_until),
+          )
+        : draft.keyPoolEnabled
+          ? draft.keys.map((item) =>
+              item.clearRisk ? undefined : item.cooldownUntil,
+            )
+          : [],
+    [draft.keyPoolEnabled, draft.keys, services, view.kind],
+  );
+  const now = useCooldownClock(activeCooldownUntils);
   const [terminalService, setTerminalService] = useState<Service | null>(null);
   const [billingService, setBillingService] = useState<string | null>(null);
   const copyFeedback = useCopyFeedback();
@@ -1603,6 +1808,8 @@ export function ServiceManager({
   const createPluginKey = createPlugin
     ? `${createPlugin.plugin}/${createPlugin.provider.id}`
     : "";
+  const createInitialConnection =
+    view.kind === "create" ? view.initialConnection : undefined;
   const editingServiceID = view.kind === "edit" ? view.serviceId : null;
   const requestedEditorTab =
     view.kind === "edit" ? (view.tab ?? "connection") : "connection";
@@ -1719,14 +1926,17 @@ export function ServiceManager({
     setFetchingOnSave(false);
     setEditorTab(requestedEditorTab);
     setCustomSite(false);
+    setClearingKeyID(null);
     if (view.kind === "list") {
+      pendingAddKeyServiceID.current = null;
+      setFocusKeyToken(0);
       setEditing(null);
       setBaseline(null);
       setLoadingRecord(false);
       return;
     }
     if (view.kind === "create") {
-      const next =
+      const base =
         view.serviceKind === "plugin" && view.plugin
           ? pluginProviderDraft(view.plugin, conversionEngineRef.current)
           : draftForKind(
@@ -1734,9 +1944,14 @@ export function ServiceManager({
               protocolsRef.current,
               conversionEngineRef.current,
             );
+      const next = view.initialConnection
+        ? applyNewAPIConnectionToDraft(base, view.initialConnection, {
+            allowAutoName: view.serviceKind === "newapi",
+          })
+        : base;
       setDraft(next);
       setEditing(null);
-      setBaseline(draftSignature(next));
+      setBaseline(draftSignature(base));
       setLoadingRecord(false);
       return;
     }
@@ -1744,14 +1959,39 @@ export function ServiceManager({
     void getService(view.serviceId)
       .then((record) => {
         if (loadGeneration.current !== generation) return;
-        const next = draftFromRecord(record);
+        const base = draftFromRecord(record);
+        let next = base;
+        if (
+          pendingAddKeyServiceID.current === record.service.id &&
+          supportsMultiKeyPool(base.kind, base.authScheme) &&
+          base.keys.length < MAX_SERVICE_KEYS
+        ) {
+          pendingAddKeyServiceID.current = null;
+          next = {
+            ...base,
+            keyPoolEnabled: true,
+            keys: [
+              ...base.keys,
+              {
+                clientKey: createDraftKeyClientID(),
+                label: "",
+                enabled: true,
+                secret: "",
+              },
+            ],
+          };
+          setFocusKeyToken((token) => token + 1);
+        } else if (pendingAddKeyServiceID.current === record.service.id) {
+          pendingAddKeyServiceID.current = null;
+        }
         setEditing(record);
         setDraft(next);
         setAdvancedOpen(next.modelListPath.trim() !== "");
-        setBaseline(draftSignature(next));
+        setBaseline(draftSignature(base));
       })
       .catch((cause) => {
         if (loadGeneration.current !== generation) return;
+        pendingAddKeyServiceID.current = null;
         setEditing(null);
         setError(errorMessage(cause, t("services.readFailed")));
       })
@@ -1759,6 +1999,7 @@ export function ServiceManager({
         if (loadGeneration.current === generation) setLoadingRecord(false);
       });
   }, [
+    createInitialConnection,
     createServiceKind,
     createPluginKey,
     editingServiceID,
@@ -1906,8 +2147,8 @@ export function ServiceManager({
     t,
   ]);
 
-  const hasSubscriptionServices = services.some((service) =>
-    isSubscriptionKind(service.kind),
+  const hasRiskPolledServices = services.some(
+    (service) => isSubscriptionKind(service.kind) || hasServiceKeyPool(service),
   );
   const serviceListScrollerRef = useRef<HTMLDivElement>(null);
   const riskPollState = useRef({
@@ -1923,7 +2164,7 @@ export function ServiceManager({
     savingOrder: serviceOrder.saving,
   };
   useEffect(() => {
-    if (view.kind !== "list" || !isReady || !hasSubscriptionServices) return;
+    if (view.kind !== "list" || !isReady || !hasRiskPolledServices) return;
     const timer = window.setInterval(() => {
       const current = riskPollState.current;
       if (document.visibilityState !== "visible") return;
@@ -1940,7 +2181,7 @@ export function ServiceManager({
       void current.onRefresh();
     }, SERVICE_RISK_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [hasSubscriptionServices, isReady, view.kind]);
+  }, [hasRiskPolledServices, isReady, view.kind]);
 
   const selectKind = (kind: ServiceKind) => {
     const next = draftForKind(kind, protocols, conversionEngine);
@@ -2274,6 +2515,7 @@ export function ServiceManager({
           failure_policy: draft.failurePolicy ?? null,
         };
         if (!isSubscriptionKind(draft.kind)) {
+          const hadKeyPool = hasServiceKeyPool(editing.service);
           patch.http = {
             base_url: draft.baseURL.trim(),
             ...vertexForDraft(draft),
@@ -2281,11 +2523,19 @@ export function ServiceManager({
               ? { vertex: null }
               : {}),
             auth: authForDraft(draft),
-            ...(draft.secret.trim()
-              ? { credential: { secret: draft.secret } }
-              : draft.removeCredential
-                ? { credential: null }
-                : {}),
+            ...(draft.keyPoolEnabled
+              ? {
+                  key_strategy: draft.keyStrategy,
+                  keys: serviceKeyInputsFromDraft(draft.keys),
+                }
+              : {
+                  ...(hadKeyPool ? { keys: null, key_strategy: null } : {}),
+                  ...(draft.secret.trim()
+                    ? { credential: { secret: draft.secret } }
+                    : draft.removeCredential
+                      ? { credential: null }
+                      : {}),
+                }),
             ...(draft.kind === "custom"
               ? { model_list_path: draft.modelListPath.trim() || null }
               : {}),
@@ -2351,9 +2601,14 @@ export function ServiceManager({
               base_url: draft.baseURL.trim(),
               ...vertexForDraft(draft),
               auth: authForDraft(draft),
-              ...(draft.secret.trim()
-                ? { credential: { secret: draft.secret } }
-                : {}),
+              ...(draft.keyPoolEnabled
+                ? {
+                    key_strategy: draft.keyStrategy,
+                    keys: serviceKeyInputsFromDraft(draft.keys),
+                  }
+                : draft.secret.trim()
+                  ? { credential: { secret: draft.secret } }
+                  : {}),
               ...(draft.kind === "custom" && draft.modelListPath.trim()
                 ? { model_list_path: draft.modelListPath.trim() }
                 : {}),
@@ -2505,6 +2760,104 @@ export function ServiceManager({
     }
   };
 
+  const clearPoolKeyRiskInList = async (service: Service, keyId: string) => {
+    const keys = service.http?.keys ?? [];
+    const index = keys.findIndex((item) => item.id === keyId);
+    const keyName = index >= 0 ? keyDisplayLabel(keys[index], index) : keyId;
+    setActionID(service.id);
+    setError(null);
+    try {
+      const record = await clearServiceKeyRisk(service.id, keyId);
+      onServiceSaved(record.service);
+      notify.success(t("services.keyPool.riskClearedToast", { name: keyName }));
+      await onRefresh();
+    } catch (cause) {
+      setError(errorMessage(cause, t("services.keyPool.riskClearFailed")));
+    } finally {
+      setActionID(null);
+    }
+  };
+
+  const togglePoolKeyInList = async (
+    service: Service,
+    keyId: string,
+    enabled: boolean,
+  ) => {
+    setActionID(service.id);
+    setError(null);
+    try {
+      const record = await getService(service.id);
+      const existingKeys = record.service.http?.keys ?? [];
+      const index = existingKeys.findIndex((item) => item.id === keyId);
+      if (index < 0) {
+        setError(t("services.keyPool.keyToggleFailed"));
+        await onRefresh();
+        return;
+      }
+      const keyName = keyDisplayLabel(existingKeys[index], index);
+      const nextKeys = existingKeys.map((item) => ({
+        id: item.id,
+        ...(item.label ? { label: item.label } : {}),
+        enabled: item.id === keyId ? enabled : item.enabled,
+      }));
+      const updated = await updateService(service.id, record.etag, {
+        http: { keys: nextKeys },
+      });
+      onServiceSaved(updated.service);
+      notify.success(
+        t(
+          enabled
+            ? "services.keyPool.keyEnabledToast"
+            : "services.keyPool.keyDisabledToast",
+          { name: keyName },
+        ),
+      );
+      await onRefresh();
+    } catch (cause) {
+      setError(errorMessage(cause, t("services.keyPool.keyToggleFailed")));
+    } finally {
+      setActionID(null);
+    }
+  };
+
+  const clearPoolKeyRiskInEditor = async (keyId: string) => {
+    if (!editing) return;
+    const generation = loadGeneration.current;
+    const index = draft.keys.findIndex((item) => item.id === keyId);
+    const keyName =
+      index >= 0 ? keyDisplayLabel(draft.keys[index], index) : keyId;
+    setClearingKeyID(keyId);
+    setError(null);
+    try {
+      const record = await clearServiceKeyRisk(editing.service.id, keyId);
+      if (loadGeneration.current !== generation) return;
+      setEditing(record);
+      setDraft((current) => ({
+        ...current,
+        keys: current.keys.map((item) =>
+          item.id === keyId
+            ? {
+                ...item,
+                clearRisk: false,
+                cooldownUntil: undefined,
+                risk: undefined,
+              }
+            : item,
+        ),
+      }));
+      onServiceSaved(record.service);
+      notify.success(t("services.keyPool.riskClearedToast", { name: keyName }));
+      void onRefresh();
+    } catch (cause) {
+      if (loadGeneration.current !== generation) return;
+      setError(errorMessage(cause, t("services.keyPool.riskClearFailed")));
+    } finally {
+      if (loadGeneration.current === generation) {
+        setClearingKeyID(null);
+      }
+    }
+  };
+
   const confirmDestructiveAction = async () => {
     if (!confirmAction) return;
     const { service } = confirmAction;
@@ -2558,6 +2911,119 @@ export function ServiceManager({
     }
   };
 
+  const supportsNewAPIChannelConn =
+    draft.kind === "newapi" || draft.plugin?.upstream === "new_api";
+  const acceptsNewAPIChannelConnInFields =
+    supportsNewAPIChannelConn ||
+    ((draft.kind === "openai_compatible" || draft.kind === "custom") &&
+      draft.authScheme !== "none");
+  const editorAllowAutoName =
+    editing === null &&
+    (draft.kind === "newapi" ||
+      draft.kind === "openai_compatible" ||
+      draft.kind === "custom");
+
+  const applyNewAPIConnection = useCallback(
+    (connection: NewAPIChannelConnection) => {
+      setDraft((current) =>
+        applyNewAPIConnectionToDraft(current, connection, {
+          allowAutoName: editorAllowAutoName,
+        }),
+      );
+      setError(null);
+      notify.success(newAPIConnectionFillNotice(connection));
+    },
+    [editorAllowAutoName],
+  );
+
+  const tryQuickFillFromPaste = (
+    event: ReactClipboardEvent,
+    enabled: boolean,
+  ) => {
+    if (!enabled) return;
+    const parsed = parseNewAPIChannelConnection(
+      event.clipboardData?.getData("text") ?? "",
+    );
+    if (!parsed.matched) return;
+    event.preventDefault();
+    if (!parsed.ok) {
+      notify.error(newAPIConnectionErrorNotice(parsed.reason));
+      return;
+    }
+    applyNewAPIConnection(parsed.connection);
+  };
+
+  const tryQuickFillFromValue = (raw: string, enabled: boolean): boolean => {
+    if (!enabled) return false;
+    const parsed = parseNewAPIChannelConnection(raw);
+    if (!parsed.matched || !parsed.ok) return false;
+    applyNewAPIConnection(parsed.connection);
+    return true;
+  };
+
+  const canPasteNewAPIInList =
+    view.kind === "list" &&
+    isReady &&
+    catalogStatus !== "loading" &&
+    billingService === null &&
+    testingService === null &&
+    terminalService === null &&
+    confirmAction === null &&
+    loginChoice === null &&
+    authorizationDialog === null &&
+    riskStart === null &&
+    !kindPickerOpen;
+
+  const canPasteNewAPIInEditor =
+    view.kind !== "list" &&
+    editorTab === "connection" &&
+    supportsNewAPIChannelConn &&
+    isReady &&
+    !saving &&
+    !fetchingOnSave &&
+    !loadingRecord &&
+    !(view.kind === "edit" && !editing) &&
+    riskStart === null;
+
+  useEffect(() => {
+    if (!canPasteNewAPIInList && !canPasteNewAPIInEditor) return;
+    const onPaste = (event: ClipboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        isEditablePasteTarget(event.target) ||
+        hasOpenModalDialog()
+      ) {
+        return;
+      }
+      const parsed = parseNewAPIChannelConnection(
+        event.clipboardData?.getData("text") ?? "",
+      );
+      if (!parsed.matched) return;
+      event.preventDefault();
+      if (!parsed.ok) {
+        notify.error(newAPIConnectionErrorNotice(parsed.reason));
+        return;
+      }
+      if (canPasteNewAPIInList) {
+        onViewChange({
+          kind: "create",
+          serviceKind: "newapi",
+          initialConnection: parsed.connection,
+        });
+        notify.success(newAPIConnectionFillNotice(parsed.connection));
+        return;
+      }
+      applyNewAPIConnection(parsed.connection);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [
+    applyNewAPIConnection,
+    canPasteNewAPIInEditor,
+    canPasteNewAPIInList,
+    onViewChange,
+  ]);
+
   // Both the editor ("Add and sign in") and the list ("Sign in") start a
   // sign-in, so either view can show the risk confirmation.
   const riskNotice = riskNoticeCopy(
@@ -2599,12 +3065,21 @@ export function ServiceManager({
 
   if (view.kind === "list") {
     const busy = catalogStatus === "loading";
-    const now = new Date();
     const suspendedCount = services.filter(
       (service) =>
         service.enabled &&
         activeServiceRisk(service, now)?.state === "suspended",
     ).length;
+    const suspendedKeyCount = services.reduce(
+      (count, service) =>
+        service.enabled
+          ? count +
+            (service.http?.keys?.filter(
+              (key) => key.enabled && key.risk?.state === "suspended",
+            ).length ?? 0)
+          : count,
+      0,
+    );
     const cards = packageCards(serviceOrder.ordered, servicePackages.packages);
     const enabledCards = cards.filter(cardEnabled).length;
     const filtered = !!query.trim() || serviceFilter !== "all";
@@ -2700,7 +3175,26 @@ export function ServiceManager({
       detail: serviceCardDetail,
       edit: (service) => onViewChange({ kind: "edit", serviceId: service.id }),
       reset: (service) => setConfirmAction({ kind: "reset-usage", service }),
-      test: setTestingService,
+      test: (service) => {
+        setTestingKeyID(null);
+        setTestingService(service);
+      },
+      testKey: (service, keyId) => {
+        setTestingKeyID(keyId);
+        setTestingService(service);
+      },
+      clearKeyRisk: (service, keyId) =>
+        void clearPoolKeyRiskInList(service, keyId),
+      toggleKey: (service, keyId, enabled) =>
+        void togglePoolKeyInList(service, keyId, enabled),
+      addKey: (service) => {
+        pendingAddKeyServiceID.current = service.id;
+        onViewChange({
+          kind: "edit",
+          serviceId: service.id,
+          tab: "connection",
+        });
+      },
       toggle: (service) => void toggleEnabled(service),
       login: startLogin,
       billing: (service) => setBillingService(service.id),
@@ -2732,11 +3226,12 @@ export function ServiceManager({
         <ServiceKindPickerDialog
           onLocalImport={onLocalImport}
           onOpenChange={setKindPickerOpen}
-          onSelect={(serviceKind, plugin) =>
+          onSelect={(serviceKind, plugin, initialConnection) =>
             onViewChange({
               kind: "create",
               serviceKind,
               ...(plugin ? { plugin } : {}),
+              ...(initialConnection ? { initialConnection } : {}),
             })
           }
           open={kindPickerOpen}
@@ -2850,6 +3345,17 @@ export function ServiceManager({
             {t("services.riskSuspendedSummary", { count: suspendedCount })}
           </FormMessage>
         ) : null}
+        {suspendedKeyCount > 0 ? (
+          <FormMessage
+            className="mb-3 truncate"
+            data-testid="service-key-risk-summary"
+            tone="warning"
+          >
+            {t("services.keyPool.suspendedSummary", {
+              count: suspendedKeyCount,
+            })}
+          </FormMessage>
+        ) : null}
         <p className="sr-only" aria-live="polite">
           {serviceOrder.saving
             ? t("services.orderSaving")
@@ -2956,9 +3462,13 @@ export function ServiceManager({
         </div>
         {testingService ? (
           <ServiceTestDialog
-            key={testingService.id}
+            key={`${testingService.id}:${testingKeyID ?? ""}`}
+            initialKeyId={testingKeyID}
             service={testingService}
-            onClose={() => setTestingService(null)}
+            onClose={() => {
+              setTestingService(null);
+              setTestingKeyID(null);
+            }}
           />
         ) : null}
         {terminalService ? (
@@ -3365,6 +3875,128 @@ export function ServiceManager({
       ? serviceAccountSummary(draft.secret)
       : null;
   const savedKeyHint = editing?.service.http?.credential_hint;
+  const canUseMultiKey = supportsMultiKeyPool(draft.kind, draft.authScheme);
+  const canExitMultiKey = !hasServiceKeyPool(
+    editing?.service ?? { http: undefined },
+  );
+  const enableMultiKeyPool = () => {
+    if (!canUseMultiKey) return;
+    const firstRow: DraftServiceKey = draft.secret.trim()
+      ? {
+          clientKey: createDraftKeyClientID(),
+          label: "",
+          enabled: true,
+          secret: draft.secret.trim(),
+        }
+      : canKeepCredential && !draft.removeCredential
+        ? {
+            clientKey: createDraftKeyClientID(),
+            label: "",
+            enabled: true,
+            secret: "",
+            ...(savedKeyHint ? { credentialHint: savedKeyHint } : {}),
+            keepSingleCredential: true,
+          }
+        : {
+            clientKey: createDraftKeyClientID(),
+            label: "",
+            enabled: true,
+            secret: "",
+          };
+    const secondRow: DraftServiceKey = {
+      clientKey: createDraftKeyClientID(),
+      label: "",
+      enabled: true,
+      secret: "",
+    };
+    setDraft((current) => ({
+      ...current,
+      secret: "",
+      removeCredential: false,
+      keyPoolEnabled: true,
+      keys: [firstRow, secondRow],
+    }));
+    setFocusKeyToken((token) => token + 1);
+    setError(null);
+  };
+  const exitMultiKeyPool = () => {
+    if (!canExitMultiKey) return;
+    const preservedLegacy = draft.keys.some(
+      (item) => item.keepSingleCredential && !item.secret.trim(),
+    );
+    const firstSecret =
+      draft.keys.find((item) => item.secret.trim())?.secret.trim() ?? "";
+    setDraft((current) => ({
+      ...current,
+      keyPoolEnabled: false,
+      keyStrategy: "priority",
+      keys: [],
+      secret: preservedLegacy ? "" : firstSecret,
+    }));
+    setError(null);
+  };
+  const handleSingleKeyPaste = (event: ReactClipboardEvent) => {
+    tryQuickFillFromPaste(event, acceptsNewAPIChannelConnInFields);
+    if (event.defaultPrevented || !canUseMultiKey) return;
+    const pasted = event.clipboardData?.getData("text") ?? "";
+    if (!isMultiLineKeyPaste(pasted)) return;
+    event.preventDefault();
+    const baseRows: DraftServiceKey[] = draft.secret.trim()
+      ? [
+          {
+            clientKey: createDraftKeyClientID(),
+            label: "",
+            enabled: true,
+            secret: draft.secret.trim(),
+          },
+        ]
+      : canKeepCredential && !draft.removeCredential
+        ? [
+            {
+              clientKey: createDraftKeyClientID(),
+              label: "",
+              enabled: true,
+              secret: "",
+              ...(savedKeyHint ? { credentialHint: savedKeyHint } : {}),
+              keepSingleCredential: true,
+            },
+          ]
+        : [];
+    const parsed = parseBatchKeysInput(
+      pasted,
+      baseRows.map((item) => item.secret).filter(Boolean),
+      MAX_SERVICE_KEYS - baseRows.length,
+    );
+    if (parsed.secrets.length === 0) {
+      notify.warning(t("services.keyPool.batchNoneValidToast"));
+      return;
+    }
+    const additions: DraftServiceKey[] = parsed.secrets.map((secret) => ({
+      clientKey: createDraftKeyClientID(),
+      label: "",
+      enabled: true,
+      secret,
+    }));
+    setDraft((current) => ({
+      ...current,
+      secret: "",
+      removeCredential: false,
+      keyPoolEnabled: true,
+      keys: [...baseRows, ...additions],
+    }));
+    setError(null);
+    const skipped = parsed.duplicateCount + parsed.truncatedCount;
+    notify.success(
+      skipped > 0
+        ? t("services.keyPool.batchImportedWithSkipsToast", {
+            count: additions.length,
+            skipped,
+          })
+        : t("services.keyPool.batchImportedToast", {
+            count: additions.length,
+          }),
+    );
+  };
   const selectedPreset = isSubscriptionKind(draft.kind)
     ? null
     : httpServicePreset(
@@ -3387,12 +4019,19 @@ export function ServiceManager({
       required
       type="url"
       value={draft.baseURL}
-      onChange={(event) =>
+      onPaste={(event) =>
+        tryQuickFillFromPaste(event, acceptsNewAPIChannelConnInFields)
+      }
+      onChange={(event) => {
+        const value = event.target.value;
+        if (tryQuickFillFromValue(value, acceptsNewAPIChannelConnInFields)) {
+          return;
+        }
         setDraft((current) => ({
           ...current,
-          baseURL: event.target.value,
-        }))
-      }
+          baseURL: value,
+        }));
+      }}
     />
   );
   const modelsEditor = (
@@ -3747,6 +4386,9 @@ export function ServiceManager({
               }
               required
               value={draft.name}
+              onPaste={(event) =>
+                tryQuickFillFromPaste(event, supportsNewAPIChannelConn)
+              }
               onChange={(event) =>
                 setDraft((current) => ({
                   ...current,
@@ -3813,7 +4455,9 @@ export function ServiceManager({
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             {isSubscriptionKind(draft.kind)
               ? t("services.independentAccounts")
-              : t("services.connectionAuthenticationHint")}
+              : supportsNewAPIChannelConn
+                ? t("services.connectionAuthenticationHintNewapi")
+                : t("services.connectionAuthenticationHint")}
           </p>
         </PanelHeader>
         <div className="grid min-w-0 gap-4 p-4">
@@ -3939,6 +4583,13 @@ export function ServiceManager({
                           vertexImplicitProject: false,
                           secret: "",
                           removeCredential: false,
+                          ...(authScheme === "google_service_account"
+                            ? {
+                                keyPoolEnabled: false,
+                                keyStrategy: "priority" as KeyRotationStrategy,
+                                keys: [],
+                              }
+                            : {}),
                           baseURL: vertexBaseURL(
                             authScheme === "google_api_key"
                               ? "global"
@@ -4046,12 +4697,20 @@ export function ServiceManager({
                   <Field label={t("services.authScheme")}>
                     <Select
                       value={draft.authScheme}
-                      onValueChange={(value) =>
+                      onValueChange={(value) => {
+                        const nextScheme = value as ServiceAuthScheme;
                         setDraft((current) => ({
                           ...current,
-                          authScheme: value as ServiceAuthScheme,
-                        }))
-                      }
+                          authScheme: nextScheme,
+                          ...(supportsMultiKeyPool(current.kind, nextScheme)
+                            ? {}
+                            : {
+                                keyPoolEnabled: false,
+                                keyStrategy: "priority" as KeyRotationStrategy,
+                                keys: [],
+                              }),
+                        }));
+                      }}
                     >
                       <SelectTrigger
                         aria-label={t("services.authScheme")}
@@ -4181,8 +4840,9 @@ export function ServiceManager({
                   pluginKey={draft.plugin.key}
                   serviceId={editing?.service.id}
                 />
-              ) : draft.authScheme !== "none" ? (
+              ) : draft.authScheme !== "none" && !draft.keyPoolEnabled ? (
                 <Field
+                  group={canUseMultiKey}
                   label={
                     editingKind
                       ? canKeepCredential
@@ -4200,35 +4860,60 @@ export function ServiceManager({
                       : undefined
                   }
                 >
-                  <Input
-                    autoComplete="new-password"
-                    aria-label={
-                      editingKind
-                        ? canKeepCredential
-                          ? t("services.apiKeyKeep")
-                          : t("services.apiKeyRequired")
-                        : "API Key"
-                    }
-                    maxLength={16_384}
-                    placeholder={
-                      canKeepCredential
-                        ? savedKeyHint
-                          ? t("services.apiKeySavedHint", {
-                              hint: savedKeyHint,
-                            })
-                          : t("services.apiKeySaved")
-                        : (pluginProvider?.key_hint ??
-                          t("services.apiKeyPaste"))
-                    }
-                    type="password"
-                    value={draft.secret}
-                    onChange={(event) =>
-                      setDraft((current) => ({
-                        ...current,
-                        secret: event.target.value,
-                      }))
-                    }
-                  />
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Input
+                      autoComplete="new-password"
+                      aria-label={
+                        editingKind
+                          ? canKeepCredential
+                            ? t("services.apiKeyKeep")
+                            : t("services.apiKeyRequired")
+                          : "API Key"
+                      }
+                      className="min-w-0 flex-1"
+                      maxLength={16_384}
+                      placeholder={
+                        canKeepCredential
+                          ? savedKeyHint
+                            ? t("services.apiKeySavedHint", {
+                                hint: savedKeyHint,
+                              })
+                            : t("services.apiKeySaved")
+                          : (pluginProvider?.key_hint ??
+                            t("services.apiKeyPaste"))
+                      }
+                      type="password"
+                      value={draft.secret}
+                      onPaste={handleSingleKeyPaste}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        if (
+                          tryQuickFillFromValue(
+                            value,
+                            acceptsNewAPIChannelConnInFields,
+                          )
+                        ) {
+                          return;
+                        }
+                        setDraft((current) => ({
+                          ...current,
+                          secret: value,
+                        }));
+                      }}
+                    />
+                    {canUseMultiKey ? (
+                      <Button
+                        className="shrink-0"
+                        data-testid="enable-multi-key"
+                        onClick={enableMultiKeyPool}
+                        size="sm"
+                        type="button"
+                        variant="outline"
+                      >
+                        {t("services.keyPool.enableMode")}
+                      </Button>
+                    ) : null}
+                  </div>
                 </Field>
               ) : null}
               {pluginProvider && draft.plugin && editing?.service.id ? (
@@ -4276,7 +4961,8 @@ export function ServiceManager({
                   />
                 </section>
               ) : null}
-              {editing?.service.http?.credential_ref ? (
+              {editing?.service.http?.credential_ref &&
+              !draft.keyPoolEnabled ? (
                 <Label className="flex items-start gap-2 border-t pt-4 text-xs font-normal text-muted-foreground">
                   <Checkbox
                     checked={draft.removeCredential}
@@ -4301,6 +4987,36 @@ export function ServiceManager({
           )}
         </div>
       </Panel>
+      {canUseMultiKey && draft.keyPoolEnabled ? (
+        <ServiceKeysEditor
+          key={editing?.service.id ?? "create"}
+          className="@[760px]:col-span-2"
+          clearingKeyId={clearingKeyID}
+          disabled={!isReady || saving || fetchingOnSave}
+          focusLatestToken={focusKeyToken}
+          keys={draft.keys}
+          now={now}
+          onChange={(keys) => setDraft((current) => ({ ...current, keys }))}
+          onClearKeyRisk={
+            editing
+              ? (keyId) => void clearPoolKeyRiskInEditor(keyId)
+              : undefined
+          }
+          onExitPool={canExitMultiKey ? exitMultiKeyPool : undefined}
+          onStrategyChange={(keyStrategy) =>
+            setDraft((current) => ({ ...current, keyStrategy }))
+          }
+          onTestKey={
+            editing
+              ? (keyId) => {
+                  setTestingKeyID(keyId);
+                  setTestingService(editing.service);
+                }
+              : undefined
+          }
+          strategy={draft.keyStrategy}
+        />
+      ) : null}
       <ServiceProxyFields
         value={draft.proxy}
         onChange={(proxy) => setDraft((current) => ({ ...current, proxy }))}
@@ -4731,6 +5447,17 @@ export function ServiceManager({
             );
             setModelPreview(null);
             setModelPreviewQuery("");
+          }}
+        />
+      ) : null}
+      {testingService ? (
+        <ServiceTestDialog
+          key={`${testingService.id}:${testingKeyID ?? ""}`}
+          initialKeyId={testingKeyID}
+          service={testingService}
+          onClose={() => {
+            setTestingService(null);
+            setTestingKeyID(null);
           }}
         />
       ) : null}

@@ -67,7 +67,7 @@ desktop-go-check:
 	cd apps/desktop && go vet ./...
 	cd apps/desktop && go test ./...
 
-DESKTOP_GO_VERSION := 1.27.3
+DESKTOP_GO_VERSION := 1.27.5
 
 # Requires Bun and Go on PATH, and Rust for the privacy and classifier workers.
 desktop-toolchain:
@@ -91,6 +91,10 @@ dev: desktop-install desktop-toolchain
 # changes reload until the next start.
 start: desktop-install desktop-toolchain
 	cd apps/desktop && $(BUN) run desktop:start
+
+.PHONY: acp
+acp:
+	cd core && go build -trimpath -o bin/astrlink-acp$$(go env GOEXE) ./cmd/astrlink-cli
 
 .PHONY: web
 web:

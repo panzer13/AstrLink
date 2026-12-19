@@ -32,6 +32,7 @@ import (
 	"github.com/QuantumNous/astrlink/core/internal/planner"
 	"github.com/QuantumNous/astrlink/core/internal/plugin"
 	"github.com/QuantumNous/astrlink/core/internal/pluginhost"
+	"github.com/QuantumNous/astrlink/core/internal/pricing"
 	"github.com/QuantumNous/astrlink/core/internal/privacy"
 	"github.com/QuantumNous/astrlink/core/internal/relaykitbridge"
 	"github.com/QuantumNous/astrlink/core/internal/secretstore"
@@ -75,6 +76,7 @@ func (function AccessTokenAuthenticatorFunc) AuthenticateAccessToken(ctx context
 }
 
 type Dependencies struct {
+	ModelMetadata            pricing.ModelMetadataStore
 	ProxyCredentials         secretstore.SecretStore
 	Resolver                 endpoint.Resolver
 	Authorizer               endpoint.Authorizer
@@ -106,6 +108,9 @@ type Dependencies struct {
 	// SubscriptionRisk is optional. It receives classified upstream ban and
 	// quota signals from Claude and Codex subscription accounts.
 	SubscriptionRisk SubscriptionRiskReporter
+	// ServiceKeyRisk is optional. It persists suspension risks for pooled HTTP
+	// API keys when key-level auth or billing errors occur.
+	ServiceKeyRisk storage.ServiceKeyRiskStore
 	// Identities is optional. It learns the client identity of recognized
 	// official Claude Code and Codex requests; nil learns nothing.
 	Identities *accountauth.IdentityRegistry
@@ -153,6 +158,7 @@ func (function PolicyWarningReporterFunc) ReportPolicyWarning(warning privacy.Wa
 }
 
 type Handler struct {
+	modelMetadata    pricing.ModelMetadataStore
 	requestMetadata  MetadataResolver
 	plugins          *pluginhost.Host
 	tasks            *taskplugin.Engine
@@ -184,6 +190,7 @@ type Handler struct {
 	conversionEngine         relaykitbridge.ConversionEngine
 	classifier               Classifier
 	subscriptionRisk         SubscriptionRiskReporter
+	serviceKeyRisk           storage.ServiceKeyRiskStore
 	identities               *accountauth.IdentityRegistry
 	sessionFingerprints      sessionFingerprints
 	claudeOfficial           ClaudeOfficial
@@ -338,6 +345,7 @@ func NewWithDependencies(dependencies Dependencies) *Handler {
 		claudeOfficialForwarder = transport.New(dependencies.ClaudeOfficial)
 	}
 	return &Handler{
+		modelMetadata:     dependencies.ModelMetadata,
 		providerTransport: providerTransport,
 		requestMetadata:   dependencies.Metadata,
 		plugins:           dependencies.Plugins,
@@ -358,6 +366,7 @@ func NewWithDependencies(dependencies Dependencies) *Handler {
 		conversionEngine:      dependencies.ConversionEngine,
 		classifier:            dependencies.Classifier,
 		subscriptionRisk:      dependencies.SubscriptionRisk,
+		serviceKeyRisk:        dependencies.ServiceKeyRisk,
 		identities:            dependencies.Identities,
 	}
 }
@@ -495,7 +504,7 @@ func (handler *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 		session.pluginsPersisted()
 		session.reportRequestPlugins()
 		if mode := builtinInternalFrom(request.Context()); mode != nil {
-			mode.Status, mode.Error = session.status, session.errorSummary
+			mode.RecordID, mode.Status, mode.Error = session.id, session.status, session.errorSummary
 		}
 	}()
 
@@ -569,13 +578,21 @@ func (handler *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	if pinned == "" {
 		session.channelBinding = handler.prepareChannelBinding(session, routingSettings, routingSettingsLoaded)
 	}
+	preferredKeyID := ""
+	if classified.PreviousResponseID != "" {
+		if affinity, found, _ := handler.lookupResponseAffinity(request.Context(), classified); found {
+			preferredKeyID = affinity.KeyID
+		}
+	}
 	resolveRequest := endpoint.ResolveRequest{
-		Protocol:      classified.Protocol,
-		Model:         classified.routingModel(),
-		Streaming:     classified.Streaming,
-		Continuation:  classified.PreviousResponseID != "",
-		AllCandidates: session.channelBinding != nil || responsesWSTurnFromContext(request.Context()) != nil || builtinInternalFrom(request.Context()) != nil,
-		Service:       pinned,
+		Protocol:       classified.Protocol,
+		Model:          classified.routingModel(),
+		Streaming:      classified.Streaming,
+		Continuation:   classified.PreviousResponseID != "",
+		AllCandidates:  session.channelBinding != nil || responsesWSTurnFromContext(request.Context()) != nil || builtinInternalFrom(request.Context()) != nil,
+		Service:        pinned,
+		SessionID:      string(session.sessionID),
+		PreferredKeyID: preferredKeyID,
 	}
 	candidates, err := handler.resolveCandidates(request.Context(), resolveRequest)
 	if err != nil {
@@ -622,13 +639,13 @@ func (handler *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Requ
 	// response it implies.
 	session.noteRoutingPin(contract.RoutingSelectionClientPin, pinned)
 	if classified.Protocol.IsModelDiscovery() {
-		handler.aggregateModelDiscovery(outWriter, request, classified, candidates, routingSettings.ModelRedirects)
+		handler.aggregateModelDiscovery(outWriter, request, classified, candidates, routingSettings)
 		return
 	}
 	candidates = handler.preferChannelBinding(request, session, candidates)
 	classified, candidates = handler.routeExtensions(request.Context(), session, classified, resolveRequest, candidates)
 	if len(candidates) > 1 && candidates[0].Failover != nil && !candidates[0].Failover.Enabled {
-		candidates = candidates[:1]
+		candidates = endpoint.KeepFirstServiceCandidates(candidates)
 	}
 	handler.executeCandidates(outWriter, request, classified, candidates)
 }
@@ -712,6 +729,7 @@ func (handler *Handler) applyPrivacy(
 	if session != nil {
 		inspectCtx = privacy.WithConversation(inspectCtx, string(session.sessionID))
 	}
+	policy.ClientType = session.inboundClientType()
 	result, err := handler.privacyFilter.Inspect(
 		inspectCtx,
 		policy,
@@ -1087,6 +1105,10 @@ func (handler *Handler) startRecordSession(request *http.Request, classified Req
 	accessTokenID, _ := AccessTokenIDFromContext(request.Context())
 	session := newRecordSession(classified, accessTokenID, handler.loadAuditSettings(request.Context()))
 	session.clientType = detectClientType(request.Header)
+	session.clientHost = classified.clientHost
+	if session.clientHost == "" {
+		session.clientHost = detectClientHostFromHeaders(request.Header)
+	}
 	session.privacyGated = handler.privacyFilter != nil
 	session.bindPersistence(handler.requestRecords, handler.auditBlobs, handler.recordLogger)
 	if handler.requestRecords != nil {
@@ -1094,8 +1116,8 @@ func (handler *Handler) startRecordSession(request *http.Request, classified Req
 		session.fingerprinter, session.linkFingerprinter = fingerprinter, linkFingerprinter
 		session.observeContext(classified.context, contextFingerprinter)
 		if session.linkFingerprinter != nil {
-			// Paseo and DeepSeek Harness subagents carry no thread ids;
-			// the prompts this conversation gives them are how they find it.
+			// Paseo, T3 Code, and DeepSeek Harness subagents carry no thread
+			// ids; the prompts this conversation gives them are how they find it.
 			session.scanner.watchSpawns(session.clientType == contract.ClientDeepSeekHarness)
 		}
 	}

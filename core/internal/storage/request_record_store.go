@@ -114,6 +114,8 @@ type SessionLinkMatch struct {
 	// ParentSessionID is the matched record's link to the conversation that
 	// started its session, nil for a top-level conversation.
 	ParentSessionID *contract.SessionID
+	// ClientHost is the orchestrator recorded on the matched record, if any.
+	ClientHost contract.ClientHost
 }
 
 // ProjectMemoryOptions picks the project and client a memory view covers.
@@ -133,11 +135,15 @@ type ProjectMemoryOptions struct {
 }
 
 type RequestRecordStore interface {
+	// GeminiValidatedRejections returns upstream model IDs with an explicit
+	// rejection as the latest conclusive observation on this connection.
+	GeminiValidatedRejections(ctx context.Context, service contract.ServiceID, revision string, models []string) (map[string]bool, error)
 	InsertRequestRecord(context.Context, contract.RequestRecord) error
 	UpsertRequestRecord(context.Context, contract.RequestRecord) error
 	ListRequestRecords(context.Context, RequestRecordListOptions) (RequestRecordPage, error)
 	ListAccessTokenUsage(context.Context, time.Time) ([]AccessTokenUsage, error)
 	GetUsageSummary(context.Context, UsageSummaryOptions) (UsageSummary, error)
+	GetModelStats(context.Context, ModelStatsOptions) (ModelStats, error)
 	GetPrivacySummary(context.Context, PrivacySummaryOptions) (PrivacySummary, error)
 	GetImageCompressionTotals(context.Context) (ImageCompressionTotals, error)
 	ListRequestRecordChildren(context.Context, contract.RequestID) ([]contract.RequestRecord, error)

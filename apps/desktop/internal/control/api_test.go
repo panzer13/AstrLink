@@ -191,7 +191,8 @@ func newBridge(t *testing.T) *bridge {
 	b := &bridge{core: newFakeCore(t), tests: &testRegistry{}, changed: map[string]int{}}
 	api := &API{Caller: b.core}
 	b.services = Services{API: api, Tests: b.tests, Owner: func(context.Context) string { return "main" },
-		OpenURL: func(url string) error { b.opened = append(b.opened, url); return nil }}
+		OpenURL:        func(url string) error { b.opened = append(b.opened, url); return nil },
+		ServiceUpdated: func() { b.changed["service"]++ }}
 	b.pricing = Pricing{api}
 	b.sync = Sync{api}
 	b.records = Records{API: api, Changed: func() { b.changed["records"]++ }}
@@ -251,7 +252,7 @@ func (b *bridge) cases() []bridgeCase {
 		}, method: get, path: "/control/v1/services/service_a/usage?refresh=1", timeout: usage, limit: normal, reply: `{"windows":[]}`},
 		{name: "get_service_reset_credits", call: func(ctx context.Context) (any, error) {
 			return s.GetServiceResetCredits(ctx, "service_a")
-		}, method: get, path: "/control/v1/services/service_a/usage/reset-credits", timeout: short, limit: normal, reply: `{"credits":1}`},
+		}, method: get, path: "/control/v1/services/service_a/usage/reset-credits", timeout: usage, limit: normal, reply: `{"credits":1}`},
 		{name: "reset_service_usage", call: func(ctx context.Context) (any, error) { return s.ResetServiceUsage(ctx, "service_a") },
 			method: post, path: "/control/v1/services/service_a/usage/reset", timeout: usage, limit: normal, reply: `{"ok":true}`},
 		{name: "test_service", call: func(ctx context.Context) (any, error) {
@@ -290,6 +291,8 @@ func (b *bridge) cases() []bridgeCase {
 			method: post, path: "/control/v1/services/service_a/logout", timeout: short, limit: normal, etag: strongTag, reply: service},
 		{name: "clear_service_risk", call: func(ctx context.Context) (any, error) { return s.ClearServiceRisk(ctx, "service_a") },
 			method: post, path: "/control/v1/services/service_a/risk/clear", timeout: short, limit: normal, etag: strongTag, reply: service},
+		{name: "clear_service_key_risk", call: func(ctx context.Context) (any, error) { return s.ClearServiceKeyRisk(ctx, "service_a", "key_01") },
+			method: post, path: "/control/v1/services/service_a/keys/key_01/clear-risk", timeout: short, limit: normal, etag: strongTag, reply: service},
 		{name: "list_service_risk_events", call: func(ctx context.Context) (any, error) {
 			return s.ListServiceRiskEvents(ctx, "service_a", ptr(uint32(20)))
 		}, method: get, path: "/control/v1/services/service_a/risk-events?limit=20", timeout: short, limit: normal, reply: `{"items":[]}`},
@@ -315,7 +318,7 @@ func (b *bridge) cases() []bridgeCase {
 			method: post, path: "/control/v1/sync/run", timeout: 320 * time.Second, limit: normal, reply: `{"ok":true}`},
 		{name: "sync_config passphrase", call: func(ctx context.Context) (any, error) {
 			return sy.SyncConfig(ctx, "passphrase", raw(`{"passphrase":"twelve-chars"}`))
-		}, method: put, path: "/control/v1/sync/passphrase", body: `{"passphrase":"twelve-chars"}`, timeout: short, limit: normal, reply: `{"ok":true}`},
+		}, method: put, path: "/control/v1/sync/passphrase", body: `{"passphrase":"twelve-chars"}`, timeout: syncPassphraseTimeout, limit: normal, reply: `{"ok":true}`},
 
 		{name: "list_request_records", call: func(ctx context.Context) (any, error) {
 			return r.ListRequestRecords(ctx, raw(`{"limit":50,"status":"succeeded"}`))
@@ -408,6 +411,10 @@ func (b *bridge) cases() []bridgeCase {
 			return u.GetUsageSummary(ctx, "2026-11-13T00:00:00+08:00", "2026-11-14T00:00:00+08:00", "Asia/Shanghai", "hour")
 		}, method: get, path: "/control/v1/usage-summary?from=2026-11-13T00%3A00%3A00%2B08%3A00&to=2026-11-14T00%3A00%3A00%2B08%3A00&time_zone=Asia%2FShanghai&bucket=hour",
 			timeout: short, limit: normal, reply: `{"buckets":[]}`},
+		{name: "get_model_stats", call: func(ctx context.Context) (any, error) {
+			return u.GetModelStats(ctx, "openai/gpt-5.2", "2026-11-13T00:00:00+08:00", "2026-11-14T00:00:00+08:00", "Asia/Shanghai", "hour")
+		}, method: get, path: "/control/v1/model-stats?model=openai%2Fgpt-5.2&from=2026-11-13T00%3A00%3A00%2B08%3A00&to=2026-11-14T00%3A00%3A00%2B08%3A00&time_zone=Asia%2FShanghai&bucket=hour",
+			timeout: short, limit: normal, reply: `{"model":"openai/gpt-5.2"}`},
 		{name: "get_privacy_summary", call: func(ctx context.Context) (any, error) {
 			return u.GetPrivacySummary(ctx, "a", "b", "UTC", "day")
 		}, method: get, path: "/control/v1/privacy-summary?from=a&to=b&time_zone=UTC&bucket=day", timeout: short, limit: normal, reply: `{"buckets":[]}`},
@@ -702,6 +709,11 @@ func TestCopyAccessTokenWritesTheSecretToTheClipboardOnly(t *testing.T) {
 func TestCommandsTellTheAppWhatChanged(t *testing.T) {
 	b := newBridge(t)
 	ctx := t.Context()
+	b.core.answer(http.StatusOK, strongTag, `{"id":"service_a","name":"A"}`)
+	patch := raw(`{"capabilities":[{"protocol":"openai.responses","mode":"native","streaming":true,"convert_to":"openai.chat"}]}`)
+	if _, err := b.services.UpdateService(ctx, "service_a", strongTag, patch); err != nil {
+		t.Fatal(err)
+	}
 	b.core.answer(http.StatusNoContent, "", "")
 	if err := b.records.DeleteRequestRecord(ctx, "req_a"); err != nil {
 		t.Fatal(err)
@@ -720,9 +732,10 @@ func TestCommandsTellTheAppWhatChanged(t *testing.T) {
 	}
 	// A refused change tells nothing.
 	b.core.answer(http.StatusConflict, "", `{}`)
+	_, _ = b.services.UpdateService(ctx, "service_a", strongTag, patch)
 	_ = b.records.DeleteRequestRecord(ctx, "req_a")
 	_, _ = b.privacy.UpdatePrivacyPolicy(ctx, strongTag, raw(`{"enabled":true}`))
-	if want := map[string]int{"records": 2, "policy": 1, "releases": 1}; !reflect.DeepEqual(b.changed, want) {
+	if want := map[string]int{"records": 2, "policy": 1, "releases": 1, "service": 1}; !reflect.DeepEqual(b.changed, want) {
 		t.Errorf("changes = %v, want %v", b.changed, want)
 	}
 }
@@ -777,5 +790,43 @@ func TestTestServiceIsCancelledByItsWindowOnly(t *testing.T) {
 		if b.services.CancelServiceTest(t.Context(), ids[0], ids[1]) {
 			t.Errorf("ids %q cancelled", ids)
 		}
+	}
+}
+
+func TestGetModelStatsValidation(t *testing.T) {
+	b := newBridge(t)
+	ctx := t.Context()
+
+	// Whole-second JS ISO timestamps (.000Z) are valid and forwarded cleanly.
+	b.core.answer(http.StatusOK, "", `{"model":"claude-sonnet-4"}`)
+	if _, err := b.usage.GetModelStats(ctx, "claude-sonnet-4", "2026-11-13T00:00:00.000Z", "2026-11-14T00:00:00.000Z", "UTC", "day"); err != nil {
+		t.Fatalf("valid .000Z range failed: %v", err)
+	}
+	if len(b.core.seen()) != 1 {
+		t.Fatalf("seen = %d, want 1", len(b.core.seen()))
+	}
+
+	b.core.answer(http.StatusOK, "", `{}`)
+	for _, tc := range []struct {
+		name                              string
+		model, from, to, timeZone, bucket string
+	}{
+		{"empty model", "", "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "UTC", "day"},
+		{"untrimmed model", " gpt-5 ", "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "UTC", "day"},
+		{"control model", "gpt-5\n", "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "UTC", "day"},
+		{"too long model", strings.Repeat("m", 1025), "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "UTC", "day"},
+		{"sub-second from", "gpt-5", "2026-11-13T00:00:00.001Z", "2026-11-14T00:00:00Z", "UTC", "day"},
+		{"reversed range", "gpt-5", "2026-11-14T00:00:00Z", "2026-11-13T00:00:00Z", "UTC", "day"},
+		{"over 366 days", "gpt-5", "2025-11-01T00:00:00Z", "2026-11-14T00:00:00Z", "UTC", "day"},
+		{"empty time_zone", "gpt-5", "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "", "day"},
+		{"local time_zone", "gpt-5", "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "Local", "day"},
+		{"bad bucket", "gpt-5", "2026-11-13T00:00:00Z", "2026-11-14T00:00:00Z", "UTC", "week"},
+	} {
+		if _, err := b.usage.GetModelStats(ctx, tc.model, tc.from, tc.to, tc.timeZone, tc.bucket); err == nil {
+			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+	if len(b.core.seen()) != 0 {
+		t.Fatalf("invalid arguments reached Core: %d calls", len(b.core.seen()))
 	}
 }

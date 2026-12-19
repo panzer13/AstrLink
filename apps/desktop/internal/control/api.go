@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // API sends the control API commands the frontend forwards to Core: each
@@ -87,6 +91,8 @@ type Services struct {
 	Owner func(ctx context.Context) string
 	// OpenURL opens a page in the system browser.
 	OpenURL func(url string) error
+	// ServiceUpdated invalidates model capabilities after a provider patch.
+	ServiceUpdated func()
 }
 
 // TestRegistry keeps the cancel functions of running connection tests
@@ -289,7 +295,11 @@ func (s Services) UpdateService(ctx context.Context, serviceID, etag string, pat
 	if err := checkServiceInput(value); err != nil {
 		return ServiceRecord{}, err
 	}
-	return s.record(ctx, http.MethodPatch, path, patch, etag)
+	record, err := s.record(ctx, http.MethodPatch, path, patch, etag)
+	if err == nil && s.ServiceUpdated != nil {
+		s.ServiceUpdated()
+	}
+	return record, err
 }
 
 // DeleteService removes a provider the page read at etag.
@@ -591,6 +601,19 @@ func (s Services) ClearServiceRisk(ctx context.Context, serviceID string) (Servi
 	return s.record(ctx, http.MethodPost, path, nil, "")
 }
 
+// ClearServiceKeyRisk clears persistent suspension risk and live rate-limit
+// cooldown for one key in a multi-key HTTP provider.
+func (s Services) ClearServiceKeyRisk(ctx context.Context, serviceID, keyID string) (ServiceRecord, error) {
+	if err := ValidateServiceKeyID(keyID); err != nil {
+		return ServiceRecord{}, err
+	}
+	path, err := servicePath(serviceID, "/keys/"+keyID+"/clear-risk")
+	if err != nil {
+		return ServiceRecord{}, err
+	}
+	return s.record(ctx, http.MethodPost, path, nil, "")
+}
+
 // ListServiceRiskEvents lists a subscription's recent upstream risk
 // events, newest first.
 func (s Services) ListServiceRiskEvents(ctx context.Context, serviceID string, limit *uint32) (json.RawMessage, error) {
@@ -619,6 +642,16 @@ func (p Pricing) ResolveCodexModels(ctx context.Context, tokenID string, models 
 	var entries map[string]json.RawMessage
 	err = json.Unmarshal(response.Body, &entries)
 	return entries, err
+}
+
+func (p Pricing) GeminiValidatedRejections(ctx context.Context, tokenID string, models []string) ([]string, error) {
+	response, err := p.send(ctx, http.MethodPost, "/control/v1/model-metadata/gemini-validated-rejections", map[string]any{"token_id": tokenID, "models": models}, "")
+	if err != nil {
+		return nil, err
+	}
+	var rejected []string
+	err = json.Unmarshal(response.Body, &rejected)
+	return rejected, err
 }
 
 // Pricing runs one pricing operation: status, catalog, estimates, model,
@@ -1173,6 +1206,44 @@ func summaryPath(route, from, to, timeZone, bucket string) string {
 // GetUsageSummary reads the usage over a window in buckets.
 func (u Usage) GetUsageSummary(ctx context.Context, from, to, timeZone, bucket string) (json.RawMessage, error) {
 	return u.value(ctx, http.MethodGet, summaryPath("/control/v1/usage-summary", from, to, timeZone, bucket), nil, "usage summary")
+}
+
+// GetModelStats reads deep statistics for one served model over a window in buckets.
+func (u Usage) GetModelStats(ctx context.Context, model, from, to, timeZone, bucket string) (json.RawMessage, error) {
+	if err := validateModelStatsArgs(model, from, to, timeZone, bucket); err != nil {
+		return nil, err
+	}
+	path := "/control/v1/model-stats?model=" + PercentEncodeQuery(model) +
+		"&from=" + PercentEncodeQuery(from) + "&to=" + PercentEncodeQuery(to) +
+		"&time_zone=" + PercentEncodeQuery(timeZone) + "&bucket=" + PercentEncodeQuery(bucket)
+	return u.value(ctx, http.MethodGet, path, nil, "model stats")
+}
+
+func validateModelStatsArgs(model, from, to, timeZone, bucket string) error {
+	if model == "" || utf8.RuneCountInString(model) > 1024 ||
+		strings.TrimSpace(model) != model || strings.IndexFunc(model, unicode.IsControl) >= 0 {
+		return errors.New("model must be a non-empty trimmed string of at most 1024 characters without control characters")
+	}
+	if err := validateRFC3339(from, "from"); err != nil {
+		return err
+	}
+	if err := validateRFC3339(to, "to"); err != nil {
+		return err
+	}
+	fromTime, fromErr := time.Parse(time.RFC3339Nano, from)
+	toTime, toErr := time.Parse(time.RFC3339Nano, to)
+	if fromErr != nil || toErr != nil || fromTime.Nanosecond() != 0 || toTime.Nanosecond() != 0 ||
+		!toTime.After(fromTime) || toTime.Sub(fromTime) > 366*24*time.Hour {
+		return errors.New("usage range must be whole seconds and span at most 366 days")
+	}
+	if timeZone == "" || timeZone == "Local" || len(timeZone) > 128 ||
+		strings.TrimSpace(timeZone) != timeZone || strings.IndexFunc(timeZone, unicode.IsControl) >= 0 {
+		return errors.New("time_zone must be an IANA time zone")
+	}
+	if bucket != "day" && bucket != "hour" {
+		return errors.New("bucket must be day or hour")
+	}
+	return nil
 }
 
 // GetPrivacySummary reads what the privacy policy did over a window, with

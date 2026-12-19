@@ -33,10 +33,17 @@ func (g *catalogGateway) ModelMetadataForModels(_ context.Context, id string, mo
 	g.requests = append(g.requests, slices.Clone(models))
 	g.mu.Unlock()
 	level := "high"
+	input := `["text","image"]`
 	if id == "two" {
 		level = "medium"
+		input = `["text"]`
 	}
-	return map[string]json.RawMessage{"official": json.RawMessage(`{"reasoning":true,"reasoning_levels":["` + level + `"]}`), "missing-field": json.RawMessage(`{"reasoning":true,"reasoning_levels":["low"]}`)}, nil
+	return map[string]json.RawMessage{
+		"official":      json.RawMessage(`{"reasoning":true,"reasoning_levels":["` + level + `"],"input":` + input + `}`),
+		"missing-field": json.RawMessage(`{"reasoning":true,"reasoning_levels":["low"],"input":["text"]}`),
+		"missing-input": json.RawMessage(`{"reasoning":true,"reasoning_levels":["high"],"input":` + input + `}`),
+		"null-input":    json.RawMessage(`{"input":["image"]}`),
+	}, nil
 }
 
 func TestCodexCatalogScopesNativeAndBulkOfficialChoices(t *testing.T) {
@@ -53,12 +60,18 @@ func TestCodexCatalogScopesNativeAndBulkOfficialChoices(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer test-one" {
 			t.Error("wrong test credential")
 		}
-		_, _ = w.Write([]byte(`{"native":{"slug":"original","default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"high"}]},"empty":{"slug":"empty","supported_reasoning_levels":[]},"missing-field":{"slug":"missing-field"}}`))
+		_, _ = w.Write([]byte(`{
+			"native":{"slug":"original","default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"high"}],"input_modalities":["text"]},
+			"empty":{"slug":"empty","supported_reasoning_levels":[],"input_modalities":[]},
+			"missing-field":{"slug":"missing-field","input_modalities":["image"]},
+			"missing-input":{"slug":"routed-model","supported_reasoning_levels":[]},
+			"null-input":{"slug":"null-input","supported_reasoning_levels":[],"input_modalities":null}
+		}`))
 	}))
 	defer srv.Close()
 	g := &catalogGateway{origin: srv.URL}
 	cache := CodexCatalogCache{}
-	ids := []string{"native", "empty", "official", "missing-field", "unknown"}
+	ids := []string{"native", "empty", "official", "missing-field", "missing-input", "null-input", "unknown"}
 	lookup := func(token string) Catalog {
 		t.Helper()
 		details, err := cache.Load(t.Context(), g, token, srv.URL, ids)
@@ -77,6 +90,13 @@ func TestCodexCatalogScopesNativeAndBulkOfficialChoices(t *testing.T) {
 	if r := first["native"].CodexReasoning().Reasoning; r == nil || !*r {
 		t.Fatalf("a native declaration with levels must read as adjustable: %+v", first["native"].CodexReasoning())
 	}
+	partial := first["missing-input"]
+	if !slices.Equal(first["null-input"].Input, []string{"image"}) {
+		t.Fatalf("missing route metadata for a null input declaration: %+v", first["null-input"])
+	}
+	if !slices.Equal(partial.Input, []string{"text", "image"}) || !partial.ReasoningKnown || partial.HasReasoning || len(partial.CodexReasoning().Levels) != 0 {
+		t.Fatalf("filling inputs changed the upstream reasoning declaration: %+v", partial)
+	}
 	if len(g.requests) != 1 || !slices.Equal(g.requests[0], ids[2:]) {
 		t.Fatalf("wanted one bulk lookup for missing declarations, got %v", g.requests)
 	}
@@ -85,8 +105,104 @@ func TestCodexCatalogScopesNativeAndBulkOfficialChoices(t *testing.T) {
 		t.Fatal("re-fetched same choices during the write")
 	}
 	other := lookup("two")
+	if !slices.Equal(other["missing-input"].Input, []string{"text"}) || !slices.Equal(other["official"].Input, []string{"text"}) {
+		t.Fatalf("wrong input modalities for the second token: %+v", other)
+	}
 	if requests.Load() != 2 || len(other["native"].CodexReasoning().Levels) != 0 || !slices.Equal(other["official"].CodexReasoning().Levels, []string{"medium"}) {
 		t.Fatal("capabilities crossed token scopes")
+	}
+}
+
+type routedCatalogGateway struct {
+	catalogGateway
+	responsesEnabled atomic.Bool
+}
+
+func (g *routedCatalogGateway) ModelMetadataForModels(ctx context.Context, token string, models []string) (map[string]json.RawMessage, error) {
+	if !g.responsesEnabled.Load() {
+		return nil, nil
+	}
+	return g.catalogGateway.ModelMetadataForModels(ctx, token, models)
+}
+
+func TestCodexCatalogRefreshesInputsAfterEnablingResponses(t *testing.T) {
+	g := &routedCatalogGateway{}
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		if g.responsesEnabled.Load() {
+			_, _ = w.Write([]byte(`{"native":{"slug":"native","input_modalities":["image"]}}`))
+			return
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	g.origin = server.URL
+	var cache CodexCatalogCache
+	check := func(native, official string) {
+		t.Helper()
+		details, err := cache.Load(t.Context(), g, "one", g.origin, []string{"native", "official"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for id, want := range map[string]string{"native": native, "official": official} {
+			info := details[id]
+			entry, err := contract.CodexCatalogEntry(id, info.CodexCatalog, nil, 0, info.Input...)
+			var model struct {
+				Input json.RawMessage `json:"input_modalities"`
+			}
+			if err != nil || json.Unmarshal(entry, &model) != nil || string(model.Input) != want {
+				t.Fatalf("%s inputs = %s, error = %v; want %s", id, model.Input, err, want)
+			}
+		}
+	}
+	check(`["text"]`, `["text"]`)
+	g.responsesEnabled.Store(true)
+	cache.Invalidate()
+	check(`["image"]`, `["text","image"]`)
+	check(`["image"]`, `["text","image"]`)
+	if reads.Load() != 2 {
+		t.Fatalf("discovery reads = %d, want one before and one after the patch", reads.Load())
+	}
+}
+
+func TestCodexCatalogDiscardsDiscoveryInvalidatedInFlight(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reads.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte("{}"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"vision":{"slug":"vision","input_modalities":["image"]}}`))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var cache CodexCatalogCache
+	done := make(chan error, 1)
+	go func() {
+		result, err := cache.Load(ctx, &catalogGateway{origin: server.URL}, "one", server.URL, []string{"vision"})
+		if err == nil && result["vision"].CodexCatalog == nil {
+			err = errors.New("catalog returned the invalidated declaration")
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("load returned before discovery: %v", err)
+	}
+	cache.Invalidate()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -58,6 +58,7 @@ type StoreResolver struct {
 	routingSettings     storage.RoutingSettingsStore
 	reader              serviceReader
 	limits              rateLimits
+	keyPool             keyPoolState
 	clock               func() time.Time
 	runtime             contract.RuntimeProfile
 	subscriptionBaseURL string
@@ -189,14 +190,29 @@ func (resolver *StoreResolver) ResolveRankedCandidates(ctx context.Context, requ
 			Streaming: request.Streaming,
 		}
 	}
-	candidates, err = resolver.availableCandidates(applyDefaults(candidates), ranking)
+	candidates, err = resolver.availableCandidates(applyDefaults(candidates), request, ranking)
 	if err != nil {
 		return nil, ranking, err
 	}
 	if !request.Protocol.IsModelDiscovery() && !request.Continuation && !request.AllCandidates && !settings.AllowUnmatchedFailover {
-		candidates = candidates[:1]
+		candidates = KeepFirstServiceCandidates(candidates)
 	}
 	return candidates, ranking, nil
+}
+
+// KeepFirstServiceCandidates retains the first candidate together with any
+// consecutive key-pool candidates belonging to the same service, dropping later
+// services when cross-provider failover is disabled.
+func KeepFirstServiceCandidates(candidates []Resolved) []Resolved {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	firstID := candidates[0].CanonicalService().ID
+	end := 1
+	for end < len(candidates) && candidates[end].CanonicalService().ID == firstID {
+		end++
+	}
+	return candidates[:end]
 }
 
 // ResolveService returns an enabled HTTP service without consulting
@@ -216,30 +232,131 @@ func (resolver *StoreResolver) ResolveService(ctx context.Context, id contract.S
 		if service.ID != id || (service.Kind.IsHTTP() && service.HTTP == nil) {
 			continue
 		}
-		return Resolved{Service: service, BaseURL: baseURLForService(service, resolver.subscriptionBaseURL), Mode: contract.CapabilityModeNative}, nil
+		resolved := Resolved{Service: service, BaseURL: baseURLForService(service, resolver.subscriptionBaseURL), Mode: contract.CapabilityModeNative}
+		if service.HasKeyPool() {
+			eligible := resolver.eligiblePoolKeys(service)
+			if len(eligible) == 0 {
+				return Resolved{}, ErrNoEndpoint
+			}
+			ordered := resolver.keyPool.orderKeys(service.ID, service.HTTP.EffectiveKeyStrategy(), "", "", eligible, true)
+			key := ordered[0]
+			resolved.KeyID = key.ID
+			resolved.KeyLabel = key.Label
+			resolved.KeyCredentialRef = key.CredentialRef
+			resolved.Endpoint, _ = service.EndpointView()
+			resolved.Endpoint.CredentialRef = key.CredentialRef
+		}
+		return resolved, nil
 	}
 	return Resolved{}, ErrNoEndpoint
 }
 
-func (resolver *StoreResolver) availableCandidates(candidates []Resolved, ranking []RankedService) ([]Resolved, error) {
+func (resolver *StoreResolver) eligiblePoolKeys(service contract.Service) []contract.ServiceKey {
+	if !service.HasKeyPool() {
+		return nil
+	}
+	withRef := make([]contract.ServiceKey, 0, len(service.HTTP.Keys))
+	withoutRef := make([]contract.ServiceKey, 0)
+	for _, key := range service.HTTP.Keys {
+		if !key.Enabled || key.Risk.Blocks() || resolver.keyPool.isSuspended(service.ID, key.ID) {
+			continue
+		}
+		if key.CredentialRef != "" {
+			withRef = append(withRef, key)
+		} else {
+			withoutRef = append(withoutRef, key)
+		}
+	}
+	if len(withRef) > 0 {
+		return withRef
+	}
+	if len(withoutRef) > 0 {
+		// Preserve one candidate when every eligible key lacks a local secret
+		// (e.g. synced without credentials) so Authorizer reports credential_unavailable.
+		return withoutRef[:1]
+	}
+	return nil
+}
+
+func (resolver *StoreResolver) availableCandidates(candidates []Resolved, request ResolveRequest, ranking []RankedService) ([]Resolved, error) {
 	available := make([]Resolved, 0, len(candidates))
 	limited := make([]RateLimitedCandidate, 0)
 	now := resolver.now()
+	advanceRR := !request.Protocol.IsModelDiscovery()
 	for _, candidate := range candidates {
-		if until := resolver.limits.until(candidate, now); !until.IsZero() {
-			MarkSkipped(ranking, candidate.CanonicalService().ID, contract.RoutingSkipRateLimited)
-			limited = append(limited, RateLimitedCandidate{
-				Service:     candidate.CanonicalService().ID,
-				ServiceName: candidate.CanonicalService().Name,
-				Model:       candidate.UpstreamModel,
-				Until:       until,
-			})
+		service := candidate.CanonicalService()
+		if !service.HasKeyPool() {
+			if until := resolver.limits.until(candidate, now); !until.IsZero() {
+				MarkSkipped(ranking, service.ID, contract.RoutingSkipRateLimited)
+				limited = append(limited, RateLimitedCandidate{
+					Service:     service.ID,
+					ServiceName: service.Name,
+					Model:       candidate.UpstreamModel,
+					Until:       until,
+				})
+				continue
+			}
+			available = append(available, candidate)
 			continue
 		}
-		available = append(available, candidate)
+
+		eligible := resolver.eligiblePoolKeys(service)
+		if len(eligible) == 0 {
+			MarkSkipped(ranking, service.ID, contract.RoutingSkipRiskPaused)
+			continue
+		}
+		readyKeys := make([]contract.ServiceKey, 0, len(eligible))
+		var serviceLimited []RateLimitedCandidate
+		for _, key := range eligible {
+			keyCandidate := candidate
+			keyCandidate.KeyID = key.ID
+			keyCandidate.KeyLabel = key.Label
+			keyCandidate.KeyCredentialRef = key.CredentialRef
+			if until := resolver.limits.until(keyCandidate, now); !until.IsZero() {
+				serviceLimited = append(serviceLimited, RateLimitedCandidate{
+					Service:     service.ID,
+					ServiceName: service.Name,
+					Model:       candidate.UpstreamModel,
+					Until:       until,
+				})
+				continue
+			}
+			readyKeys = append(readyKeys, key)
+		}
+		if len(readyKeys) == 0 {
+			if len(serviceLimited) > 0 {
+				MarkSkipped(ranking, service.ID, contract.RoutingSkipRateLimited)
+				limited = append(limited, serviceLimited...)
+			}
+			continue
+		}
+		ordered := resolver.keyPool.orderKeys(
+			service.ID,
+			service.HTTP.EffectiveKeyStrategy(),
+			request.SessionID,
+			request.PreferredKeyID,
+			readyKeys,
+			advanceRR,
+		)
+		for _, key := range ordered {
+			expanded := candidate
+			expanded.KeyID = key.ID
+			expanded.KeyLabel = key.Label
+			expanded.KeyCredentialRef = key.CredentialRef
+			expanded.Endpoint.CredentialRef = key.CredentialRef
+			available = append(available, expanded)
+		}
 	}
 	if len(available) == 0 {
-		return nil, &RateLimitedCandidatesError{Limits: limited}
+		if len(limited) > 0 {
+			return nil, &RateLimitedCandidatesError{Limits: limited}
+		}
+		return nil, &CapabilityUnavailableError{
+			Protocol:  request.Protocol,
+			Model:     request.Model,
+			Modes:     []contract.CapabilityMode{contract.CapabilityModeNative, contract.CapabilityModeDelegated},
+			Streaming: request.Streaming,
+		}
 	}
 	return available, nil
 }
@@ -418,6 +535,21 @@ func (resolver *StoreResolver) unschedulableReason(candidate contract.Service) c
 	// the pause expires or the user restores them.
 	case candidate.Kind.IsSubscription() && candidate.Subscription.Risk.Blocks(resolver.now()):
 		return contract.RoutingSkipRiskPaused
+	case candidate.HasKeyPool():
+		hasEnabled := false
+		for _, key := range candidate.HTTP.Keys {
+			if !key.Enabled {
+				continue
+			}
+			hasEnabled = true
+			if !key.Risk.Blocks() && !resolver.keyPool.isSuspended(candidate.ID, key.ID) {
+				return ""
+			}
+		}
+		if !hasEnabled {
+			return contract.RoutingSkipDisabled
+		}
+		return contract.RoutingSkipRiskPaused
 	default:
 		return ""
 	}
@@ -469,13 +601,24 @@ func rankCandidates(endpoints []contract.Service, request ResolveRequest, subscr
 func planService(candidate contract.Service, request ResolveRequest, subscriptionBaseURL string, runtime contract.RuntimeProfile) (Resolved, contract.RoutingSkipReason) {
 	// The service's own redirects pick the model it serves; every check below
 	// applies to that model, and only the upstream request carries it.
+	model := request.Model
 	if !request.Protocol.IsModelDiscovery() {
 		served, ok := candidate.UpstreamModelFor(request.Model)
 		if !ok {
 			return Resolved{}, contract.RoutingSkipModelNotListed
 		}
-		request.Model = served
+		model = served
 	}
+	resolved, skip := planModel(candidate, request, model, candidate.ModelProtocol(model), runtime)
+	if skip == "" {
+		resolved.Endpoint, _ = candidate.EndpointView()
+		resolved.BaseURL = baseURLForService(candidate, subscriptionBaseURL)
+	}
+	return resolved, skip
+}
+
+// planModel chooses a capability for an already resolved upstream model.
+func planModel(candidate contract.Service, request ResolveRequest, model string, format contract.ProtocolID, runtime contract.RuntimeProfile) (Resolved, contract.RoutingSkipReason) {
 	skip := contract.RoutingSkipProtocolUnsupported
 	narrow := func(reason contract.RoutingSkipReason) {
 		if reason == contract.RoutingSkipConversionUnavailable || skip == contract.RoutingSkipProtocolUnsupported {
@@ -483,12 +626,14 @@ func planService(candidate contract.Service, request ResolveRequest, subscriptio
 		}
 	}
 	for _, mode := range []contract.CapabilityMode{contract.CapabilityModeNative, contract.CapabilityModeDelegated} {
-		if !supportsRequest(candidate, request, mode) {
-			narrow(capabilitySkip(candidate, request.Protocol, request, mode))
+		if !supportsProtocol(candidate, request.Protocol, request.Streaming, mode) {
+			if request.Streaming && supportsProtocol(candidate, request.Protocol, false, mode) {
+				narrow(contract.RoutingSkipStreamingUnsupported)
+			}
 			continue
 		}
 		upstreamProtocol, planType := request.Protocol, contract.PlanType("")
-		if format := candidate.ModelProtocol(request.Model); format != "" && request.Protocol.IsModelFormat() {
+		if format != "" && request.Protocol.IsModelFormat() {
 			// The model's format decides how the provider is called; enabled
 			// protocols only choose which clients may enter.
 			if mode != contract.CapabilityModeNative {
@@ -503,23 +648,12 @@ func planService(candidate contract.Service, request ResolveRequest, subscriptio
 				planType = contract.PlanTypeRelayKit
 			}
 		}
-		legacy, _ := candidate.EndpointView()
 		return Resolved{
-			Service: candidate, Endpoint: legacy,
-			BaseURL: baseURLForService(candidate, subscriptionBaseURL), Mode: mode,
-			UpstreamModel: request.Model, UpstreamProtocol: upstreamProtocol, PlanType: planType,
+			Service: candidate, Mode: mode,
+			UpstreamModel: model, UpstreamProtocol: upstreamProtocol, PlanType: planType,
 		}, ""
 	}
 	return Resolved{}, skip
-}
-
-// capabilitySkip separates a provider that lacks protocol in mode from one that
-// only cannot stream it.
-func capabilitySkip(candidate contract.Service, protocol contract.ProtocolID, request ResolveRequest, mode contract.CapabilityMode) contract.RoutingSkipReason {
-	if request.Streaming && supportsProtocol(candidate, protocol, request.Model, false, mode) {
-		return contract.RoutingSkipStreamingUnsupported
-	}
-	return contract.RoutingSkipProtocolUnsupported
 }
 
 func supportsModelConversion(runtime contract.RuntimeProfile, from, to contract.ProtocolID, streaming bool) bool {
@@ -559,20 +693,12 @@ func baseURLForService(service contract.Service, subscriptionBaseURL string) str
 	return service.HTTP.BaseURL
 }
 
-func supportsRequest(endpoint contract.Service, request ResolveRequest, mode contract.CapabilityMode) bool {
-	return supportsProtocol(endpoint, request.Protocol, request.Model, request.Streaming, mode)
-}
-
 func supportsProtocol(
 	endpoint contract.Service,
 	protocol contract.ProtocolID,
-	model string,
 	streaming bool,
 	mode contract.CapabilityMode,
 ) bool {
-	if !protocol.IsModelDiscovery() && !containsModel(endpoint.Models, model) {
-		return false
-	}
 	for _, capability := range endpoint.Capabilities {
 		if capability.Protocol != protocol || capability.Mode != mode {
 			continue
@@ -581,15 +707,6 @@ func supportsProtocol(
 			continue
 		}
 		return true
-	}
-	return false
-}
-
-func containsModel(models []string, requested string) bool {
-	for _, model := range models {
-		if model == requested {
-			return true
-		}
 	}
 	return false
 }
@@ -615,4 +732,5 @@ var (
 	_ CandidateResolver   = (*StoreResolver)(nil)
 	_ RankingResolver     = (*StoreResolver)(nil)
 	_ RateLimitController = (*StoreResolver)(nil)
+	_ KeyPoolController   = (*StoreResolver)(nil)
 )

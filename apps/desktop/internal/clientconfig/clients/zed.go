@@ -18,7 +18,7 @@ import (
 // once per provider, and again after the port moves. Zed tells the model
 // only the model's name.
 
-var Zed = cc.New(zed{})
+var Zed = cc.Register(zed{})
 
 type zed struct{}
 
@@ -76,6 +76,7 @@ func zedRank(name string) int {
 
 func zedModelEntry(id, protocol string, details cc.Catalog) map[string]any {
 	d := details[id]
+	images := slices.Contains(d.Input, "image")
 	if protocol == "anthropic.messages" {
 		context, output := uint64(zedAnthropicContext), uint64(zedAnthropicOutput)
 		if d.ContextWindow != nil {
@@ -88,7 +89,7 @@ func zedModelEntry(id, protocol string, details cc.Catalog) map[string]any {
 			"name":              id,
 			"max_tokens":        number(context),
 			"max_output_tokens": number(output),
-			"capabilities":      map[string]any{"tools": true, "images": false, "prompt_caching": true},
+			"capabilities":      map[string]any{"tools": true, "images": images, "prompt_caching": true},
 		}
 	}
 	context := uint64(zedDefaultContext)
@@ -101,7 +102,7 @@ func zedModelEntry(id, protocol string, details cc.Catalog) map[string]any {
 		"max_tokens": number(context),
 		"capabilities": map[string]any{
 			"tools":                 true,
-			"images":                false,
+			"images":                images,
 			"parallel_tool_calls":   false,
 			"prompt_cache_key":      false,
 			"chat_completions":      protocol != "openai.responses",
@@ -120,8 +121,6 @@ func zedSettingsFile(home agents.Home) string {
 }
 
 func (zed) ID() string        { return "zed" }
-func (zed) Name() string      { return "Zed" }
-func (zed) Kind() cc.Kind     { return cc.KindPaste }
 func (zed) ListsModels() bool { return true }
 func (zed) Protocols() []string {
 	return []string{"openai.chat", "openai.responses", "anthropic.messages"}

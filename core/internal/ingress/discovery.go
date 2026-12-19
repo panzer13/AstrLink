@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/astrlink/core/contract"
+	"github.com/QuantumNous/astrlink/core/internal/claudeofficial"
 	"github.com/QuantumNous/astrlink/core/internal/endpoint"
 	"github.com/QuantumNous/astrlink/core/internal/networkproxy"
 	"github.com/QuantumNous/astrlink/core/internal/planner"
@@ -58,14 +60,16 @@ type discoveryResult struct {
 	failure    executionFailure
 	privacyErr error
 	rateLimit  *endpoint.RateLimitedCandidate
+	statusCode int
 }
 
 // discoveryEntry keeps the upstream's original entry bytes together with the
 // public model ID used for conflict handling.
 type discoveryEntry struct {
-	id           string
-	raw          json.RawMessage
-	codexCatalog json.RawMessage
+	id            string
+	raw           json.RawMessage
+	codexCatalog  json.RawMessage
+	metadataInput []string
 }
 
 // aggregateModelDiscovery serves a model listing from every capable enabled
@@ -81,24 +85,29 @@ func (handler *Handler) aggregateModelDiscovery(
 	request *http.Request,
 	classified Request,
 	candidates []endpoint.Resolved,
-	redirects []contract.ModelRedirect,
+	settings contract.RoutingSettings,
 ) {
 	if request.Context().Err() != nil {
 		return
 	}
-	results := make([]discoveryResult, len(candidates))
+	groups := groupDiscoveryCandidatesByService(candidates)
+	groupCandidates := make([]endpoint.Resolved, len(groups))
+	for index, group := range groups {
+		groupCandidates[index] = group[0]
+	}
+	results := make([]discoveryResult, len(groups))
 	indexes := make(chan int)
 	var group sync.WaitGroup
-	for range min(maxConcurrentDiscoveryFetches, len(candidates)) {
+	for range min(maxConcurrentDiscoveryFetches, len(groups)) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
 			for index := range indexes {
-				results[index] = handler.fetchModelDiscovery(request, classified, candidates[index])
+				results[index] = handler.fetchModelDiscoveryGroup(request, classified, groups[index])
 			}
 		}()
 	}
-	for index := range candidates {
+	for index := range groups {
 		indexes <- index
 	}
 	close(indexes)
@@ -128,15 +137,6 @@ func (handler *Handler) aggregateModelDiscovery(
 		session.notePrivacyDecision(decision, contract.RequestStatusSucceeded)
 		session.notePrivacyOutcome(outcome, nil, nil, nil)
 	}
-	upstreamOnly := classified.Protocol == contract.ProtocolOpenAIModels && request.Header.Get(contract.CodexUpstreamCatalogHeader) == "1"
-	if upstreamOnly {
-		for i, result := range results {
-			if result.outcome != discoveryOutcomeFetched {
-				continue
-			}
-			results[i].entries = withCodexRedirects(result.entries, candidates[i].CanonicalService().EffectiveModelRedirects())
-		}
-	}
 	merged, succeeded := mergeDiscoveryEntries(results)
 	if succeeded == 0 {
 		handler.writeDiscoveryFailure(writer, request, classified, results)
@@ -150,16 +150,13 @@ func (handler *Handler) aggregateModelDiscovery(
 	}
 	var body []byte
 	var err error
-	if upstreamOnly {
-		body, err = encodeUpstreamCodexCatalog(withCodexRedirects(visible, redirects))
-	} else {
-		merged, err = appendRedirectDiscoveryEntries(classified.Protocol, visible, redirects)
-		if err == nil {
-			if wantsCodexModelCatalog(request, classified.Protocol) {
-				body, err = encodeCodexModelCatalog(merged)
-			} else {
-				body, err = encodeDiscoveryList(classified.Protocol, merged)
-			}
+	merged, err = appendRedirectDiscoveryEntries(classified.Protocol, visible, settings.ModelRedirects)
+	if err == nil {
+		upstreamOnly := classified.Protocol == contract.ProtocolOpenAIModels && request.Header.Get(contract.CodexUpstreamCatalogHeader) == "1"
+		if upstreamOnly || wantsCodexModelCatalog(request, classified.Protocol) {
+			body, err = handler.routedCodexCatalog(request, merged, results, groupCandidates, settings, upstreamOnly)
+		} else {
+			body, err = encodeDiscoveryList(classified.Protocol, merged)
 		}
 	}
 
@@ -188,6 +185,62 @@ func (handler *Handler) aggregateModelDiscovery(
 	if session := recordSessionFromContext(request.Context()); session != nil {
 		session.noteSucceeded()
 	}
+}
+
+// groupDiscoveryCandidatesByService keeps service order intact while grouping
+// consecutive key-pool candidates for the same service so discovery queries
+// each service once and falls back across its keys on auth/rate-limit failure.
+func groupDiscoveryCandidatesByService(candidates []endpoint.Resolved) [][]endpoint.Resolved {
+	groups := make([][]endpoint.Resolved, 0, len(candidates))
+	indexByService := make(map[contract.ServiceID]int, len(candidates))
+	for _, candidate := range candidates {
+		serviceID := candidate.CanonicalService().ID
+		if existingIdx, exists := indexByService[serviceID]; exists && serviceID != "" {
+			groups[existingIdx] = append(groups[existingIdx], candidate)
+			continue
+		}
+		if serviceID != "" {
+			indexByService[serviceID] = len(groups)
+		}
+		groups = append(groups, []endpoint.Resolved{candidate})
+	}
+	return groups
+}
+
+func discoveryKeyFallbackEligible(result discoveryResult) bool {
+	if result.outcome == discoveryOutcomeFetched || result.outcome == discoveryOutcomeAborted || result.privacyErr != nil {
+		return false
+	}
+	if result.rateLimit != nil {
+		return true
+	}
+	if result.outcome == discoveryOutcomeExcluded && result.failure.kind == executionFailureCredential {
+		return true
+	}
+	switch result.statusCode {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests, 529:
+		return true
+	default:
+		return false
+	}
+}
+
+func (handler *Handler) fetchModelDiscoveryGroup(
+	request *http.Request,
+	classified Request,
+	candidates []endpoint.Resolved,
+) discoveryResult {
+	var last discoveryResult
+	for index, candidate := range candidates {
+		last = handler.fetchModelDiscovery(request, classified, candidate)
+		if last.outcome == discoveryOutcomeFetched || last.outcome == discoveryOutcomeAborted || last.privacyErr != nil {
+			return last
+		}
+		if index+1 >= len(candidates) || !discoveryKeyFallbackEligible(last) {
+			return last
+		}
+	}
+	return last
 }
 
 func (handler *Handler) fetchModelDiscovery(
@@ -235,7 +288,19 @@ func (handler *Handler) fetchModelDiscovery(
 		}}
 	}
 
-	if candidate.Service.Kind == contract.ServiceKindDroidSubscription || candidate.Service.Kind == contract.ServiceKindVertex {
+	// An official Claude account keeps no token to list models with; its
+	// claude CLI names them when the account's models are refreshed. Without
+	// the CLI runtime it cannot serve, so it lists nothing, as inference
+	// refuses it.
+	official := claudeofficial.Official(candidate.Service)
+	if official && handler.claudeOfficial == nil {
+		return discoveryResult{outcome: discoveryOutcomeExcluded, failure: executionFailure{
+			kind:       executionFailureCredential,
+			err:        errClaudeOfficialUnavailable,
+			endpointID: candidate.Service.ID,
+		}}
+	}
+	if official || candidate.Service.Kind == contract.ServiceKindDroidSubscription || candidate.Service.Kind == contract.ServiceKindVertex {
 		// These providers expose configured models; Vertex catalog discovery belongs in the editor.
 		entries, synthesizeErr := synthesizeDiscoveryEntries(classified.Protocol, candidate.Service.Models)
 		if synthesizeErr != nil {
@@ -363,11 +428,15 @@ func (handler *Handler) fetchModelDiscovery(
 		}}
 	}
 	if recorder.status < http.StatusOK || recorder.status >= http.StatusMultipleChoices {
-		return discoveryResult{outcome: discoveryOutcomeFailed, failure: executionFailure{
-			kind:       executionFailureUpstream,
-			err:        discoveryStatusError(recorder),
-			endpointID: candidate.Service.ID,
-		}}
+		return discoveryResult{
+			outcome:    discoveryOutcomeFailed,
+			statusCode: recorder.status,
+			failure: executionFailure{
+				kind:       executionFailureUpstream,
+				err:        discoveryStatusError(recorder),
+				endpointID: candidate.Service.ID,
+			},
+		}
 	}
 	discoveryBody, bodyErr := transport.DecodeBody(
 		recorder.body.Bytes(), strings.Join(recorder.Header().Values("Content-Encoding"), ","), maxResponseInspectionBytes,
@@ -390,7 +459,9 @@ func (handler *Handler) fetchModelDiscovery(
 	} else {
 		entries, entriesErr = parseDiscoveryEntries(classified.Protocol, discoveryBody)
 	}
-	if entriesErr == nil {
+	// Only a Codex catalog declares reasoning levels. A data[].id listing
+	// can advertise input types without updating the learned reasoning choices.
+	if entriesErr == nil && ojson.GetBytes(discoveryBody, "models").IsArray() {
 		handler.codexModels.remember(entries)
 	}
 	if entriesErr != nil {
@@ -529,7 +600,11 @@ func parseDiscoveryEntries(protocol contract.ProtocolID, body []byte) ([]discove
 		if err := json.Unmarshal(identity[identityKey], &id); err != nil || id == "" {
 			return nil, errDiscoveryResponseInvalid
 		}
-		entries = append(entries, discoveryEntry{id: id, raw: element})
+		entry := discoveryEntry{id: id, raw: element}
+		if protocol == contract.ProtocolOpenAIModels {
+			entry.codexCatalog = subscription.CodexInputDeclaration(id, identity["input_modalities"])
+		}
+		entries = append(entries, entry)
 	}
 	return entries, nil
 }
@@ -581,13 +656,10 @@ func appendRedirectDiscoveryEntries(
 		return entries, nil
 	}
 	listed := make(map[string]struct{}, len(entries))
-	catalogs := make(map[string]json.RawMessage, len(entries))
 	for _, entry := range entries {
 		listed[discoveryModelID(protocol, entry.id)] = struct{}{}
-		catalogs[discoveryModelID(protocol, entry.id)] = entry.codexCatalog
 	}
 	sources := make([]string, 0)
-	sourceCatalogs := make(map[string]json.RawMessage)
 	for _, redirect := range redirects {
 		if !redirect.Enabled || redirect.From == "" || redirect.From == contract.AstrLinkAutoModelID {
 			continue
@@ -603,7 +675,6 @@ func appendRedirectDiscoveryEntries(
 		}
 		listed[redirect.From] = struct{}{}
 		sources = append(sources, redirect.From)
-		sourceCatalogs[redirect.From] = catalogs[redirect.To]
 	}
 	if len(sources) == 0 {
 		return entries, nil
@@ -611,9 +682,6 @@ func appendRedirectDiscoveryEntries(
 	synthesized, err := synthesizeDiscoveryEntries(protocol, sources)
 	if err != nil {
 		return nil, err
-	}
-	for index := range synthesized {
-		synthesized[index].codexCatalog = sourceCatalogs[discoveryModelID(protocol, synthesized[index].id)]
 	}
 	entries = append(entries, synthesized...)
 	sort.Slice(entries, func(left, right int) bool {
@@ -744,7 +812,7 @@ func discoveryStatusError(recorder *discoveryResponseRecorder) error {
 		strings.Join(recorder.Header().Values("Content-Encoding"), ","),
 	)
 	capture.observe(recorder.body.Bytes())
-	if message := nativeErrorMessage(capture.response()); message != "" {
+	if message := capture.response().Message(); message != "" {
 		return fmt.Errorf("%w: %s", err, message)
 	}
 	return err

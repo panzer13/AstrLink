@@ -18,11 +18,13 @@ import {
   inspectorChainRows,
   inspectorPart,
   inspectorTitle,
+  mayHoldPrivacyPlaceholder,
   modelRedirectSummary,
   parseImageCompression,
   parsePolicySummary,
   policyDecision,
   policyKindTable,
+  recordTrajectoryRows,
   callProgressAtListOffset,
   callProgressAtScrollLeft,
   listOffsetForCall,
@@ -1510,6 +1512,35 @@ describe("request trajectory model", () => {
     );
   });
 
+  it("rules out text without placeholders in one scan and still finds every kind", () => {
+    const plain = "a long plain body, 4000 tokens, 192.168.0.1 ".repeat(2000);
+    expect(mayHoldPrivacyPlaceholder(plain)).toBe(false);
+    expect(splitPrivacyHighlights(plain)).toEqual([{ text: plain }]);
+    expect(extractPrivacyHits(plain)).toEqual([]);
+    for (const sample of [
+      "<PRIVATE_EMAIL_aaaaaaaaaaaaaaaa>",
+      "<SECRET>",
+      "<SECRET_1a2b>",
+      "redacted-a1b2c3d4e5f6@private.invalid",
+      "REDACTED-A1B2C3D4E5F6@PRIVATE.INVALID",
+      "https://private.invalid/r/0f1e2d3c4b5a",
+      "+1-555-555-0123",
+      "4000 0000 0000 0123",
+      "4000000000000123",
+      "xx00redacted0123456789",
+      "203.0.113.7",
+      "192.0.2.1",
+      "198.51.100.25",
+      "2001:DB8::a1b2",
+    ]) {
+      const text = `before ${sample} after`;
+      expect(mayHoldPrivacyPlaceholder(text)).toBe(true);
+      expect(splitPrivacyHighlights(text).find((span) => span.kind)?.text).toBe(
+        sample,
+      );
+    }
+  });
+
   it("highlights natural stand-ins without splitting the surrounding text", () => {
     expect(
       splitPrivacyHighlights("mail redacted-a1b2c3d4e5f6@private.invalid now"),
@@ -1741,5 +1772,70 @@ describe("request trajectory model", () => {
       { text: "alice@example.com " },
       { text: "<PRIVATE_EMAIL_aaaaaaaaaaaaaaaa>", kind: "email" },
     ]);
+  });
+
+  it("attaches non-secret key attribution to upstream and retry trajectory rows", () => {
+    const rootRecord: RequestRecord = {
+      id: "req_pool_root",
+      parent_request_id: null,
+      attempt_index: 1,
+      child_count: 1,
+      started_at: "2026-12-18T08:00:00Z",
+      completed_at: "2026-12-18T08:00:01Z",
+      status: "failed",
+      input_protocol: "openai.chat",
+      requested_model: "gpt-4o",
+      streaming: false,
+      route_id: "route_1",
+      service_id: "svc_pool",
+      local_access_token_id: null,
+      http_status: 429,
+      latency_ms: 100,
+      usage: null,
+      error: null,
+      audit: {
+        request_body_captured: false,
+        response_content_captured: false,
+        request_body_truncated: false,
+        response_content_truncated: false,
+        upstream_request_body_captured: false,
+        upstream_response_content_captured: false,
+        upstream_request_body_truncated: false,
+        upstream_response_content_truncated: false,
+      },
+      privacy_restore: null,
+      recovery: {
+        service_key_id: "key_a",
+        service_key_label: "Key A",
+        service_key_hint: "…3c91",
+        action: "failover",
+        delay_ms: 0,
+      },
+      ...emptyTrajectoryFields,
+    };
+    const childRecord: RequestRecord = {
+      ...rootRecord,
+      id: "req_pool_child",
+      parent_request_id: rootRecord.id,
+      attempt_index: 2,
+      child_count: 0,
+      status: "succeeded",
+      http_status: 200,
+      recovery: {
+        service_key_id: "key_b",
+        service_key_label: "Key B",
+        service_key_hint: "…6b19",
+        delay_ms: 0,
+      },
+    };
+    const rows = recordTrajectoryRows(rootRecord, {
+      [rootRecord.id]: [childRecord],
+    });
+    const upstream = rows.find((item) => item.chip === "UPSTREAM");
+    const retry = rows.find((item) => item.chip === "RETRY");
+    expect(upstream?.serviceKey).toBe("Key A (…3c91)");
+    expect(upstream?.summary).toContain("Key A (…3c91)");
+    expect(retry?.serviceKey).toBe("Key B (…6b19)");
+    expect(retry?.summary).toContain("Key B (…6b19)");
   });
 });

@@ -26,9 +26,9 @@ import (
 // registerClientCommands binds the services that write client configs and
 // check the client proxy (src/native-host/commands-clients.ts), and keeps
 // the configs this gateway wrote on its current address.
-func registerClientCommands(h *host.Host) {
+func registerClientCommands(h *host.Host, catalog *cc.CodexCatalogCache) {
 	api := &control.API{Caller: h}
-	gateway := clientGateway{host: h, catalog: &cc.CodexCatalogCache{}, tokens: control.Tokens{API: api}, pricing: control.Pricing{API: api}}
+	gateway := clientGateway{host: h, catalog: catalog, tokens: control.Tokens{API: api}, pricing: control.Pricing{API: api}}
 	mygo.Bind(Clients{host: h, gateway: gateway, writeClipboard: h.WriteClipboard})
 	h.OnStarted(func() {
 		if syncsClientConfigsAtStartup(h.Instance()) {
@@ -85,6 +85,10 @@ func (g clientGateway) RevealAccessToken(ctx context.Context, tokenID string) (s
 
 func (g clientGateway) ModelMetadataForModels(ctx context.Context, tokenID string, models []string) (map[string]json.RawMessage, error) {
 	return g.pricing.ResolveCodexModels(ctx, tokenID, models)
+}
+
+func (g clientGateway) GeminiValidatedRejections(ctx context.Context, tokenID string, models []string) ([]string, error) {
+	return g.pricing.GeminiValidatedRejections(ctx, tokenID, models)
 }
 
 func (g clientGateway) CodexModels(ctx context.Context, tokenID, inferenceURL string, models []string) (cc.Catalog, error) {

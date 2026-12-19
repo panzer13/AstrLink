@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/astrlink/core/contract"
 	"github.com/QuantumNous/astrlink/core/internal/accesstoken"
+	"github.com/QuantumNous/astrlink/core/internal/endpoint"
 	"github.com/QuantumNous/astrlink/core/internal/pricing"
 	"github.com/QuantumNous/astrlink/core/internal/privacy"
 	"github.com/QuantumNous/astrlink/core/internal/relaykitbridge"
@@ -43,9 +45,12 @@ const (
 )
 
 type Dependencies struct {
+	// ACPRelay manages local agent processes. Only desktop operators can use it.
+	ACPRelay           http.HandlerFunc
 	BuiltinToolTester  BuiltinToolTester
 	PricingStore       PricingStore
 	PricingManager     *pricing.Manager
+	ModelResolver      endpoint.Resolver
 	ServiceStore       storage.ServiceStore
 	AccessTokenManager AccessTokenManager
 	PolicyStore        storage.PolicyStore
@@ -125,6 +130,13 @@ type RateLimitReleaser interface {
 	ReleaseRateLimits(contract.ServiceID)
 }
 
+// ServiceKeyPoolInspector is optionally satisfied by *endpoint.StoreResolver
+// to inspect and release per-key cooldowns and in-memory suspensions.
+type ServiceKeyPoolInspector interface {
+	ReleaseKeyRateLimits(contract.ServiceID, string)
+	ServiceKeyCooldowns(contract.ServiceID) map[string]time.Time
+}
+
 // CodingPlanUsage is satisfied by *codingplan.Fetcher.
 type CodingPlanUsage interface {
 	Usage(context.Context, contract.Service) (contract.SubscriptionUsage, error)
@@ -157,6 +169,7 @@ type Handler struct {
 	builtinToolTester BuiltinToolTester
 	pricingStore      PricingStore
 	pricingManager    *pricing.Manager
+	modelResolver     endpoint.Resolver
 	routingSettings   storage.RoutingSettingsStore
 	routingSettingsMu sync.Mutex
 	version           contract.VersionResponse
@@ -243,7 +256,18 @@ func newHandler(version contract.VersionResponse, dependencies Dependencies) (*H
 		capabilities.ConversionEngine = relaykitbridge.Descriptor(dependencies.ConversionEngine)
 	}
 	routingSettings, _ := dependencies.ServiceStore.(storage.RoutingSettingsStore)
+	if dependencies.ModelResolver == nil && dependencies.ServiceStore != nil {
+		resolver, err := endpoint.NewStoreResolver(dependencies.ServiceStore)
+		if err != nil {
+			return nil, err
+		}
+		if dependencies.ConversionEngine != nil {
+			resolver.WithRuntimeProfile(contract.RuntimeProfile{RelayKitAvailable: true, Edges: dependencies.ConversionEngine.Edges()})
+		}
+		dependencies.ModelResolver = resolver
+	}
 	handler := &Handler{
+		modelResolver:     dependencies.ModelResolver,
 		builtinToolTester: dependencies.BuiltinToolTester,
 		clientIdentities:  dependencies.ClientIdentities,
 		pricingStore:      dependencies.PricingStore, pricingManager: dependencies.PricingManager,
@@ -301,12 +325,14 @@ func newHandler(version contract.VersionResponse, dependencies Dependencies) (*H
 	}
 	handler.mux.HandleFunc(PricingPath+"/", handler.authenticated(handler.pricingResource, RoleObserver))
 	handler.mux.HandleFunc(ModelMetadataPath, handler.authenticated(handler.getOnly(handler.getModelMetadata), RoleObserver))
-	handler.mux.HandleFunc(ModelMetadataPath+"/resolve", handler.authenticatedBy(handler.resolveModelMetadata, func(r *http.Request) Role {
+	modelQueryRole := func(r *http.Request) Role {
 		if r.Method == http.MethodPost {
 			return RoleObserver
 		}
 		return RoleOperator
-	}))
+	}
+	handler.mux.HandleFunc(ModelMetadataPath+"/resolve", handler.authenticatedBy(handler.resolveModelMetadata, modelQueryRole))
+	handler.mux.HandleFunc(ModelMetadataPath+"/gemini-validated-rejections", handler.authenticatedBy(handler.resolveGeminiValidatedRejections, modelQueryRole))
 	handler.mux.HandleFunc(BuiltinToolsPath, handler.authenticated(handler.builtinToolResource, RoleOperator))
 	handler.mux.HandleFunc(PluginsPath, handler.authenticatedBy(handler.pluginsResource, pluginsRequiredRole))
 	handler.mux.HandleFunc(PluginsPath+"/", handler.authenticatedBy(handler.pluginsResource, pluginsRequiredRole))
@@ -347,6 +373,9 @@ func newHandler(version contract.VersionResponse, dependencies Dependencies) (*H
 		handler.registerServiceRoutes()
 	}
 	handler.registerClaudeCLIRoutes()
+	if dependencies.ACPRelay != nil {
+		handler.mux.HandleFunc("/control/v1/acp-relay", handler.authenticated(dependencies.ACPRelay, RoleOperator))
+	}
 	handler.mux.HandleFunc(ServiceOrderPath, handler.authenticated(handler.serviceOrderResource, RoleObserver))
 	handler.mux.HandleFunc(ServicePackagesPath, handler.authenticated(handler.servicePackagesResource, RoleObserver))
 	handler.mux.HandleFunc(ServicePackagesPath+"/", handler.authenticated(handler.servicePackagesResource, RoleObserver))

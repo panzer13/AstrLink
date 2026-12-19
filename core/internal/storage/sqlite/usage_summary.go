@@ -14,6 +14,27 @@ import (
 	"github.com/QuantumNous/astrlink/core/internal/storage"
 )
 
+// servedModelExpr resolves the upstream model sent to the provider, matching
+// billing: the served recovery model, then a routing redirect target, then the
+// client's requested model.
+const servedModelExpr = `COALESCE(
+        NULLIF(json_extract(NULLIF(recovery_json, ''), '$.upstream_model'), ''),
+        NULLIF(json_extract(NULLIF(model_redirect_json, ''), '$.to'), ''),
+        requested_model)`
+
+// builtinResultRecord identifies an outer turn whose model calls have their
+// own records. Older successful turns can be recognized by the local response
+// ID. Keep local failures (e.g. expired tool state) as outcomes in their own
+// right, and never treat a provider's response ID as a local one.
+func builtinResultRecord(table string) string {
+	return fmt.Sprintf(`(CASE WHEN %[1]s.service_id IS NULL AND %[1]s.attempt_index = 0
+AND %[1]s.input_protocol = 'openai.responses' THEN
+    json_extract(NULLIF(%[1]s.routing_decision_json, ''), '$.result_request_id') IS NOT NULL
+    OR (%[1]s.status = 'succeeded' AND COALESCE(%[1]s.http_status, 200) < 400
+        AND COALESCE(%[1]s.output_response_id, '') GLOB 'resp_tool_*')
+ELSE 0 END)`, table)
+}
+
 // GetUsageSummary streams only the fields used by inference statistics. Detailed
 // plans, events, audit data, cursors, discovery and retry children stay in the database.
 func (store *Store) GetUsageSummary(ctx context.Context, options storage.UsageSummaryOptions) (storage.UsageSummary, error) {
@@ -53,11 +74,8 @@ func getUsageSummary(ctx context.Context, reader historyReader, options storage.
 		routeColumns = gatewayRewriteColumns("request_records")
 	}
 	rows, err := reader.QueryContext(ctx, `SELECT started_at, status, http_status,
-    service_id, COALESCE(
-        NULLIF(json_extract(NULLIF(recovery_json, ''), '$.upstream_model'), ''),
-        NULLIF(json_extract(NULLIF(model_redirect_json, ''), '$.to'), ''),
-        requested_model), local_access_token_id, usage_json, latency_ms, client_type, plugin_records_json,
-    `+routeColumns+`
+    service_id, `+servedModelExpr+`, local_access_token_id, usage_json, streaming, first_token_ms, latency_ms, client_type, plugin_records_json,
+    `+builtinResultRecord("request_records")+`, `+routeColumns+`
 FROM request_records
 WHERE parent_request_id IS NULL AND started_at >= ? AND started_at < ?
   AND input_protocol NOT IN (?, ?)`,
@@ -73,18 +91,24 @@ WHERE parent_request_id IS NULL AND started_at >= ? AND started_at < ?
 	hourModels := map[usageHourModelKey]*storage.UsageHourModelBucket{}
 	routes := map[string]*storage.UsageRoute{}
 	performance := map[string]*servicePerformance{}
+	modelPerformance := map[string]*servicePerformance{}
 	tokenPerformance := map[string]*servicePerformance{}
 	plugins := map[string]*storage.UsagePluginGroup{}
 	var outcomes []pluginOutcome
 	var startedAt, status string
-	var httpStatus, latency sql.NullInt64
+	var streaming bool
+	var httpStatus, firstToken, latency sql.NullInt64
 	var service, model, localAccessTokenID, usageJSON, clientType sql.NullString
 	var pluginRecords []byte
 	var rewritten gatewayRewriteRow
 	for rows.Next() {
-		if err := rows.Scan(append([]any{&startedAt, &status, &httpStatus, &service, &model, &localAccessTokenID, &usageJSON, &latency, &clientType, &pluginRecords},
+		var wrapper bool
+		if err := rows.Scan(append([]any{&startedAt, &status, &httpStatus, &service, &model, &localAccessTokenID, &usageJSON, &streaming, &firstToken, &latency, &clientType, &pluginRecords, &wrapper},
 			rewritten.targets()...)...); err != nil {
 			return result, fmt.Errorf("scan usage summary: %w", err)
+		}
+		if wrapper && status != "succeeded" && status != "failed" {
+			continue
 		}
 		switch contract.RequestStatus(status) {
 		case contract.RequestStatusSucceeded, contract.RequestStatusFailed:
@@ -109,6 +133,14 @@ WHERE parent_request_id IS NULL AND started_at >= ? AND started_at < ?
 		}
 		local := started.In(zone)
 		date := local.Format("2006-01-02")
+		// Entry plugins can act on the outer request itself.
+		var readable bool
+		if outcomes, readable = readPluginOutcomes(pluginRecords, outcomes[:0]); readable {
+			countPluginOutcomes(plugins, outcomes, date)
+		}
+		if wrapper {
+			continue
+		}
 		if days[date] == nil {
 			days[date] = &storage.UsageTimeBucket{Date: date}
 		}
@@ -136,12 +168,6 @@ WHERE parent_request_id IS NULL AND started_at >= ? AND started_at < ?
 		}
 
 		result.ScannedRecords++
-		// Records the summary cannot read are left out, as in the plugin
-		// statistics.
-		var readable bool
-		if outcomes, readable = readPluginOutcomes(pluginRecords, outcomes[:0]); readable {
-			countPluginOutcomes(plugins, outcomes, date)
-		}
 		// The same definition the desktop shows per call: an explicit failure,
 		// or a call stored as succeeded that came back 4xx/5xx. A failure
 		// consumes no tokens and is not a request here, so it only ever adds to
@@ -168,21 +194,30 @@ WHERE parent_request_id IS NULL AND started_at >= ? AND started_at < ?
 			if performance[service.String] == nil {
 				performance[service.String] = &servicePerformance{}
 			}
-			performance[service.String].observe(usage, latency)
+			performance[service.String].observe(usage, streaming, firstToken, latency)
+		}
+		if trimmed := strings.TrimSpace(model.String); trimmed != "" {
+			if modelPerformance[trimmed] == nil {
+				modelPerformance[trimmed] = &servicePerformance{}
+			}
+			modelPerformance[trimmed].observe(usage, streaming, firstToken, latency)
 		}
 		if _, ok := tokenWhitelist[localAccessTokenID.String]; localAccessTokenID.Valid && ok {
 			if tokenPerformance[localAccessTokenID.String] == nil {
 				tokenPerformance[localAccessTokenID.String] = &servicePerformance{}
 			}
-			tokenPerformance[localAccessTokenID.String].observe(usage, latency)
+			tokenPerformance[localAccessTokenID.String].observe(usage, streaming, firstToken, latency)
 		}
 		if withDetail {
 			bucket := usageHourModelBucket(hourModels, date, local.Hour(), model.String)
 			bucket.Requests++
 			bucket.TotalTokens += int64(usage.TotalTokens)
 		}
+		sampleInput, sampleRead := cacheSample(usage)
 		for _, target := range targets {
 			target.Requests++
+			target.CacheSampleInputTokens += sampleInput
+			target.CacheSampleReadTokens += sampleRead
 			target.InputTokens += int64(usage.InputTokens)
 			target.OutputTokens += int64(usage.OutputTokens)
 			target.TotalTokens += int64(usage.TotalTokens)
@@ -227,6 +262,9 @@ WHERE parent_request_id IS NULL AND started_at >= ? AND started_at < ?
 	})
 	for id, group := range services {
 		group.Performance = performance[id].summary()
+	}
+	for id, group := range models {
+		group.Performance = modelPerformance[id].summary()
 	}
 	for id, group := range tokens {
 		group.Performance = tokenPerformance[id].summary()

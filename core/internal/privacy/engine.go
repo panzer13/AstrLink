@@ -132,6 +132,9 @@ func (engine *Engine) Inspect(ctx context.Context, policy Policy, protocol contr
 		return Result{}, ErrDetectorUnavailable
 	}
 	findings = alignStructuredFindings(extracted, findings)
+	if policy.Mode == ModeLocalModel {
+		findings = filterLocalModelFindings(findings, segments, document.declaredTools)
+	}
 	accepted, suppressed := engine.partitionFindings(policy, findings, segments)
 	if len(accepted) == 0 {
 		return Result{
@@ -168,7 +171,7 @@ func (engine *Engine) Inspect(ctx context.Context, policy Policy, protocol contr
 		if slices.ContainsFunc(accepted, func(finding Finding) bool { return finding.Kind == KindIPAddress }) {
 			allocator.ledger = engine.standIns.conversation(ctx, conversationFrom(ctx))
 		}
-		skillListed := placeholderSkillListed(protocol, body)
+		skillListed := placeholderSkillListed(policy.ClientType, protocol, body)
 		notice := ""
 		if policy.PlaceholderNotice && !skillListed {
 			notice = placeholderNoticeText(policy.ResponseRestore && policy.RestoreToolArguments)

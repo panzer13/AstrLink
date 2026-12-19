@@ -16,12 +16,13 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile
 COPY assets/branding/ /src/assets/branding/
 COPY contracts/examples/ /src/contracts/examples/
+COPY core/clientcatalog/clients.json /src/core/clientcatalog/clients.json
 COPY core/internal/console/webui/placeholder.html /src/core/internal/console/webui/
 COPY apps/desktop/ ./
 RUN bun run build:web && cd /src && bun apps/desktop/scripts/stage-web.mjs
 
 # Core and the CLI, cross-compiled without cgo.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS go
+FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS go
 ARG TARGETOS TARGETARCH
 # Set by CI to stamp the source revision; the image has no .git to read it from.
 ARG ASTRLINK_COMMIT=unknown
@@ -100,7 +101,9 @@ COPY --from=rust /out/astrlink-privacy-worker /opt/astrlink/
 COPY --from=onnxruntime /out/libonnxruntime.so.1.23.2 /opt/astrlink/
 COPY --chmod=0755 docker/run-as-astrlink.sh /opt/astrlink/run-as-astrlink
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/astrlink-entrypoint
-RUN ln -s /opt/astrlink/run-as-astrlink /usr/local/bin/astrlink \
+RUN ln -s /opt/astrlink/astrlink-cli /opt/astrlink/astrlink-acp \
+    && ln -s /opt/astrlink/run-as-astrlink /usr/local/bin/astrlink-acp \
+    && ln -s /opt/astrlink/run-as-astrlink /usr/local/bin/astrlink \
     && ln -s /opt/astrlink/run-as-astrlink /usr/local/bin/astrlink-core
 
 COPY LICENSE LICENSING.md /usr/share/doc/astrlink/licenses/

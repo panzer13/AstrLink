@@ -53,6 +53,8 @@ security:
 x-astrlink-implementation:
   milestone: M3-unified-service-slice
   implemented_operations:
+    - GET /control/v1/acp-relay
+    - POST /control/v1/acp-relay
     - GET /control/v1/builtin-tools/{kind}/credential
     - PUT /control/v1/builtin-tools/{kind}/credential
     - DELETE /control/v1/builtin-tools/{kind}/credential
@@ -84,12 +86,14 @@ x-astrlink-implementation:
     - GET /control/v1/services/{service_id}/usage
     - POST /control/v1/services/{service_id}/usage/reset
     - POST /control/v1/services/{service_id}/risk/clear
+    - POST /control/v1/services/{service_id}/keys/{key_id}/clear-risk
     - GET /control/v1/services/{service_id}/risk-events
     - GET /control/v1/service-packages
     - PATCH /control/v1/service-packages/{package_id}
     - GET /control/v1/access-tokens
     - GET /control/v1/access-token-usage
     - GET /control/v1/usage-summary
+    - GET /control/v1/model-stats
     - GET /control/v1/privacy-summary
     - GET /control/v1/image-compression-totals
     - POST /control/v1/access-tokens
@@ -398,16 +402,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [token_id, models]
-              properties:
-                token_id: { type: string, minLength: 1 }
-                models:
-                  type: array
-                  minItems: 1
-                  maxItems: 500
-                  items: { type: string, minLength: 1, maxLength: 256 }
+              $ref: "#/components/schemas/TokenModelQuery"
       responses:
         "200":
           description: Known entries keyed by the requested model ID.
@@ -420,6 +415,28 @@ paths:
         "400": { description: Invalid input. }
         "401": { description: Local control authentication required. }
         "404": { description: Unknown access token. }
+  /control/v1/model-metadata/gemini-validated-rejections:
+    post:
+      x-astrlink-role: observer
+      x-astrlink-implementation-status: implemented
+      tags: [Services]
+      operationId: resolveGeminiValidatedRejections
+      summary: List models whose Gemini routes have all rejected VALIDATED tool calls.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TokenModelQuery" }
+      responses:
+        "200":
+          description: Requested model IDs whose latest conclusive observation on every eligible route is a rejection of VALIDATED.
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+        "400": { description: Invalid input. }
+        "401": { description: Local control authentication required. }
+        "404": { description: Unknown access token. }
+        "503": { description: Model routing or request history is unavailable. }
   /control/v1/health:
     get:
       x-astrlink-role: public
@@ -878,6 +895,102 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+  /control/v1/acp-relay:
+    get:
+      x-astrlink-role: operator
+      x-astrlink-implementation-status: implemented
+      operationId: getACPRelay
+      summary: List ACP Link routes, local launch presets and recent turns.
+      responses:
+        "200":
+          description: Current ACP Link state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ACPRelaySnapshot" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      x-astrlink-role: operator
+      x-astrlink-implementation-status: implemented
+      operationId: updateACPRelay
+      summary: Manage an ACP Link route, test its handshake or act on a turn.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [action]
+                  properties:
+                    action: { type: string, const: rescan }
+                - type: object
+                  required: [action, agent]
+                  description: Publish the local catalog client and prepare its connection if needed. Repeated requests reuse its route.
+                  properties:
+                    action: { type: string, const: addLocal }
+                    agent: { $ref: "#/components/schemas/ACPRouteID" }
+                - type: object
+                  required: [action, agent, route]
+                  properties:
+                    action: { type: string, enum: [add, update] }
+                    agent: { $ref: "#/components/schemas/ACPRouteID" }
+                    enabled: { type: boolean }
+                    revision: { type: string }
+                    route:
+                      type: object
+                      required: [id, name, command, args]
+                      properties:
+                        id: { $ref: "#/components/schemas/ACPRouteID" }
+                        clientId:
+                          {
+                            type: string,
+                            description: Built-in client that supplied this launch preset.,
+                          }
+                        name: { type: string, maxLength: 100 }
+                        command: { type: string }
+                        args:
+                          {
+                            type: array,
+                            items: { type: string },
+                            maxItems: 128,
+                          }
+                        env:
+                          type: object
+                          description: Omitted keys retain their values. Null removes an override.
+                          additionalProperties: { type: [string, "null"] }
+                - type: object
+                  required: [action, agent]
+                  properties:
+                    action: { type: string, enum: [remove, probe] }
+                    agent: { $ref: "#/components/schemas/ACPRouteID" }
+                    revision: { type: string }
+                - type: object
+                  required: [action, agent, enabled]
+                  properties:
+                    action: { type: string, enum: [enable] }
+                    agent: { $ref: "#/components/schemas/ACPRouteID" }
+                    revision: { type: string }
+                    enabled: { type: boolean }
+                - type: object
+                  required: [action, turn]
+                  properties:
+                    action: { type: string, enum: [cancel] }
+                    turn: { type: string }
+                - type: object
+                  required: [action, turn, permission, option]
+                  properties:
+                    action: { type: string, enum: [permission] }
+                    turn: { type: string }
+                    permission: { type: string }
+                    option: { type: string }
+      responses:
+        "200":
+          description: Updated ACP Link state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ACPRelaySnapshot" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /control/v1/claude-cli:
     get:
       x-astrlink-role: observer
@@ -1304,6 +1417,40 @@ paths:
           $ref: "#/components/responses/Conflict"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /control/v1/services/{service_id}/keys/{key_id}/clear-risk:
+    x-astrlink-implementation-status: implemented
+    parameters:
+      - $ref: "#/components/parameters/ServiceId"
+      - $ref: "#/components/parameters/ServiceKeyId"
+    post:
+      x-astrlink-role: operator
+      tags: [Services]
+      operationId: clearServiceKeyRisk
+      summary: Clear persistent suspension risk and live cooldown for one key in a multi-key HTTP provider.
+      description: |
+        Clears persisted `http.keys[].risk` and any in-memory rate-limit
+        cooldown or suspension mark for the named key of an HTTP API-key
+        provider. Stored key credentials remain untouched.
+      responses:
+        "200":
+          description: Updated service details with the key's risk and cooldown cleared.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Service"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
   /control/v1/services/{service_id}/risk-events:
     x-astrlink-implementation-status: implemented
     parameters:
@@ -1400,6 +1547,60 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UsageSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /control/v1/model-stats:
+    x-astrlink-implementation-status: implemented
+    get:
+      x-astrlink-role: observer
+      tags: [Requests]
+      operationId: getModelStats
+      summary: Summarize retained root requests for a single model in a calendar window.
+      description: >-
+        Returns totals, status counts, overall performance, sparse day and optional
+        local-hour buckets with per-bucket performance, and per-service and per-client
+        breakdowns with performance for one served model. Models match by the upstream
+        model sent to the provider (recovery upstream_model, then model_redirect target,
+        then requested_model), matching usage-summary. Retry children, model discovery,
+        and builtin wrapper turns are excluded. Pending, blocked and cancelled requests
+        appear only in status_counts. Returns 200 with zeroed totals and empty arrays
+        when the model has no records in the window.
+      parameters:
+        - name: model
+          in: query
+          required: true
+          description: Non-empty trimmed model identifier (1..1024 characters, no control characters).
+          schema: { type: string, minLength: 1, maxLength: 1024 }
+        - name: from
+          in: query
+          required: true
+          description: Inclusive whole-second RFC3339 timestamp.
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: true
+          description: Exclusive whole-second RFC3339 timestamp, at most 366 days after from.
+          schema: { type: string, format: date-time }
+        - name: time_zone
+          in: query
+          required: true
+          schema: { type: string, examples: [Asia/Tokyo] }
+        - name: bucket
+          in: query
+          required: true
+          description: Day buckets are always included; hour also includes local-hour buckets.
+          schema: { type: string, enum: [day, hour] }
+      responses:
+        "200":
+          description: Complete statistics for the model over the retained window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelStats"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -4045,6 +4246,15 @@ components:
       required: true
       schema:
         $ref: ./protocol-capabilities.schema.json#/$defs/ResourceId
+    ServiceKeyId:
+      name: key_id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 3
+        maxLength: 64
+        pattern: "^[A-Za-z0-9_-]{3,64}$"
     AccessTokenId:
       name: token_id
       in: path
@@ -4260,6 +4470,17 @@ components:
             description: Restricted tiered expression with USD per million token coefficients.,
           }
       additionalProperties: false
+    TokenModelQuery:
+      type: object
+      additionalProperties: false
+      required: [token_id, models]
+      properties:
+        token_id: { type: string, minLength: 1 }
+        models:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items: { type: string, minLength: 1, maxLength: 256 }
     ModelMetadata:
       type: object
       required:
@@ -4552,6 +4773,8 @@ components:
           total_tokens,
           cache_read_tokens,
           cache_write_tokens,
+          cache_sample_input_tokens,
+          cache_sample_read_tokens,
         ]
       properties:
         requests: { type: integer, minimum: 0 }
@@ -4561,6 +4784,14 @@ components:
         total_tokens: { type: integer, minimum: 0 }
         cache_read_tokens: { type: integer, minimum: 0 }
         cache_write_tokens: { type: integer, minimum: 0 }
+        cache_sample_input_tokens:
+          type: integer
+          minimum: 0
+          description: Input tokens of complete requests with valid, explicitly reported cache reads.
+        cache_sample_read_tokens:
+          type: integer
+          minimum: 0
+          description: Cache reads from those same requests. Divide by cache_sample_input_tokens for the hit rate.
     UsageStatusCounts:
       type: object
       additionalProperties: false
@@ -4666,8 +4897,11 @@ components:
       additionalProperties: false
       description: >-
         Performance of successful root inference requests in the selected window;
-        present on by_service and by_token groups and access-token usage periods. Failed requests, retry children, model
-        discovery and incomplete usage are excluded. Null means no eligible samples.
+        present on by_service, by_model and by_token groups, model-stats
+        summaries/buckets/groups, and access-token usage periods. Failed requests,
+        retry children and model discovery are excluded. Cache hit rate and output
+        tokens/sec also exclude incomplete usage; average TTFT and average latency
+        include all successful calls with valid timing. Null means no eligible samples.
       required:
         [cache_hit_rate, output_tokens_per_second, cache_samples, speed_samples]
       properties:
@@ -4679,9 +4913,71 @@ components:
         output_tokens_per_second:
           type: [number, "null"]
           minimum: 0
-          description: Output tokens divided by total generation seconds for streaming requests with positive output and valid latency and TTFT. Each generation duration is max(latency - TTFT, 500 ms).
+          description: Output tokens divided by total whole-call latency seconds for requests with positive output and positive latency.
+        average_ttft_ms:
+          type: [number, "null"]
+          minimum: 0
+          description: Mean time-to-first-token in milliseconds across streaming requests with recorded first_token_ms >= 0.
+        average_latency_ms:
+          type: [number, "null"]
+          minimum: 0
+          description: Mean whole-call latency in milliseconds across requests with recorded latency_ms > 0.
         cache_samples: { type: integer, minimum: 0 }
         speed_samples: { type: integer, minimum: 0 }
+        ttft_samples: { type: integer, minimum: 0 }
+        latency_samples: { type: integer, minimum: 0 }
+    ModelStatsBucket:
+      allOf:
+        - $ref: "#/components/schemas/UsageTotals"
+        - type: object
+          required: [date, performance]
+          properties:
+            date: { type: string, format: date }
+            hour: { type: integer, minimum: 0, maximum: 23 }
+            performance:
+              $ref: "#/components/schemas/ServicePerformance"
+      unevaluatedProperties: false
+    ModelStats:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          model,
+          totals,
+          status_counts,
+          performance,
+          by_day,
+          by_hour,
+          by_service,
+          by_client,
+          scanned_records,
+        ]
+      properties:
+        model: { type: string, minLength: 1, maxLength: 1024 }
+        totals:
+          $ref: "#/components/schemas/UsageTotals"
+          unevaluatedProperties: false
+        status_counts:
+          $ref: "#/components/schemas/UsageStatusCounts"
+        performance:
+          $ref: "#/components/schemas/ServicePerformance"
+        by_day:
+          type: array
+          description: Sparse local-day buckets with per-day performance, oldest first.
+          items: { $ref: "#/components/schemas/ModelStatsBucket" }
+        by_hour:
+          type: array
+          description: Sparse local-hour buckets with per-hour performance, oldest first. Empty when bucket is day.
+          items: { $ref: "#/components/schemas/ModelStatsBucket" }
+        by_service:
+          type: array
+          description: Per-provider breakdown with performance populated, ordered by total tokens then requests.
+          items: { $ref: "#/components/schemas/UsageGroup" }
+        by_client:
+          type: array
+          description: Per-client breakdown with performance populated; unknown and historical records share the null id.
+          items: { $ref: "#/components/schemas/UsageGroup" }
+        scanned_records: { type: integer, minimum: 0 }
     UsagePluginGroup:
       type: object
       additionalProperties: false
@@ -5690,6 +5986,20 @@ components:
           type: string
           maxLength: 256
           description: Actual model used by this attempt. Privileged local metadata; never injected into public inference errors.
+        service_key_id:
+          type: string
+          minLength: 3
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]{3,64}$"
+          description: Non-secret key pool slot identifier that served this attempt, when the service uses a multi-key pool.
+        service_key_label:
+          type: string
+          maxLength: 64
+          description: Non-secret user label of the key slot that served this attempt.
+        service_key_hint:
+          type: string
+          maxLength: 16
+          description: Non-secret trailing display hint (e.g. "…8f2a") of the key that served this attempt.
         action:
           type: string
           enum: [retry, failover]
@@ -5754,6 +6064,95 @@ components:
           pattern: "^(?:global|us|eu|[a-z]+-[a-z]+[0-9]+)$"
       additionalProperties: false
       description: Project and location for Vertex service account authentication, with the official base_url for this location. Omit for Express API keys. Saved service account connections without this object infer the project from the key and the location from base_url. Service accounts support Gemini, Messages and Chat; Express supports Gemini. Responses entries require conversion to a supported upstream format.
+    KeyRotationStrategy:
+      type: string
+      enum: [priority, round_robin, sticky]
+      description: Selection strategy for a multi-key HTTP API provider pool. Defaults to priority when omitted.
+    ServiceKeyRisk:
+      type: object
+      required: [state, code, observed_at]
+      properties:
+        state:
+          type: string
+          enum: [suspended]
+        code:
+          type: string
+          enum:
+            [
+              invalid_api_key,
+              insufficient_quota,
+              auth_forbidden,
+              payment_required,
+            ]
+        message:
+          type: string
+          maxLength: 240
+          description: Sanitized single-line upstream error excerpt; never contains credential material.
+        http_status:
+          type: integer
+          minimum: 100
+          maximum: 599
+        observed_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+    ServiceKey:
+      type: object
+      required: [id, enabled]
+      properties:
+        id:
+          type: string
+          minLength: 3
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]{3,64}$"
+        label:
+          type: string
+          maxLength: 64
+        enabled:
+          type: boolean
+        credential_ref:
+          type: string
+          pattern: "^local://service/[a-z][a-z0-9_-]{2,95}/key/[A-Za-z0-9_-]{3,64}$"
+          readOnly: true
+        credential_hint:
+          type: string
+          maxLength: 16
+          pattern: "^…"
+          readOnly: true
+          description: Last four characters of the saved API key prefixed with an ellipsis; returned on operator service reads (both single-service reads and service lists) and omitted for observers or keys shorter than twelve characters.
+        cooldown_until:
+          type: string
+          format: date-time
+          readOnly: true
+          description: Live in-memory rate-limit cooldown deadline for this key, if active.
+        risk:
+          $ref: "#/components/schemas/ServiceKeyRisk"
+      additionalProperties: false
+    ServiceKeyInput:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 3
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]{3,64}$"
+        label:
+          type: string
+          maxLength: 64
+        enabled:
+          type: boolean
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 16384
+          writeOnly: true
+        keep_single_credential:
+          type: boolean
+          description: When promoting a legacy single-key HTTP service to multi-key mode, atomically moves its existing single credential into this key slot.
+        clear_risk:
+          type: boolean
+          description: Clear persisted risk and live cooldown on an existing key without replacing its secret.
+      additionalProperties: false
     HTTPServiceConnection:
       type: object
       required: [base_url, auth]
@@ -5784,6 +6183,14 @@ components:
             Last four characters of the saved API key, prefixed with an ellipsis.
             Returned only on the operator's single-service read and never persisted;
             keys shorter than twelve characters have no hint.
+        key_strategy:
+          $ref: "#/components/schemas/KeyRotationStrategy"
+        keys:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/ServiceKey"
+          description: Multi-key pool slots for HTTP API-key providers; omitted for single-key providers.
       additionalProperties: false
     SubscriptionServiceConnection:
       type: object
@@ -5995,6 +6402,13 @@ components:
           $ref: ./protocol-capabilities.schema.json#/$defs/ServiceAuth
         credential:
           $ref: "#/components/schemas/CredentialInput"
+        key_strategy:
+          $ref: "#/components/schemas/KeyRotationStrategy"
+        keys:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/ServiceKeyInput"
       additionalProperties: false
     ServicePlugin:
       type: object
@@ -6115,6 +6529,19 @@ components:
             - $ref: "#/components/schemas/CredentialInput"
             - type: "null"
               description: Remove the stored HTTP credential.
+        key_strategy:
+          oneOf:
+            - $ref: "#/components/schemas/KeyRotationStrategy"
+            - type: "null"
+              description: Reset key rotation strategy to default priority.
+        keys:
+          oneOf:
+            - type: array
+              maxItems: 64
+              items:
+                $ref: "#/components/schemas/ServiceKeyInput"
+            - type: "null"
+              description: Exit multi-key pool mode and remove pool key credentials.
       additionalProperties: false
     ServicePatch:
       type: object
@@ -7530,8 +7957,13 @@ components:
           cherry_studio,
           goose,
           antigravity,
+          oi,
         ]
       description: Best-effort client label from original inbound headers, before upstream identity rewriting. Display metadata only; never an authenticated identity. Unknown means no recognized signature. Historical records omit this field.
+    ClientHost:
+      type: string
+      enum: [paseo, t3_code]
+      description: Best-effort orchestrator or host application that launched the inbound client, derived from local HTTP headers, MCP tool catalogs, and orchestration envelopes. Display and grouping metadata only; omitted when unknown.
     RequestRecord:
       type: object
       required:
@@ -7563,6 +7995,8 @@ components:
       properties:
         client_type:
           $ref: "#/components/schemas/ClientType"
+        client_host:
+          $ref: "#/components/schemas/ClientHost"
         recovery:
           $ref: "#/components/schemas/RequestRecovery"
         id:
@@ -7985,6 +8419,9 @@ components:
       required: [skipped]
       description: Why routing chose service_id for this attempt. Omitted for historical records, model discovery, requests still waiting for a provider, and resolvers that cannot rank providers.
       properties:
+        result_request_id:
+          type: string
+          description: The separately recorded model call whose outcome this built-in tool turn returned.
         selected:
           $ref: "#/components/schemas/RoutingSelection"
         skipped:
@@ -8138,6 +8575,8 @@ components:
           description: Set on a subagent's calls; the conversation that started it.
         client_type:
           $ref: "#/components/schemas/ClientType"
+        client_host:
+          $ref: "#/components/schemas/ClientHost"
         model:
           type: string
           minLength: 1
@@ -8211,6 +8650,8 @@ components:
       properties:
         client_type:
           $ref: "#/components/schemas/ClientType"
+        client_host:
+          $ref: "#/components/schemas/ClientHost"
         id:
           $ref: ./protocol-capabilities.schema.json#/$defs/ResourceId
         title:
@@ -10075,6 +10516,131 @@ components:
       type: string
       enum: [browser, device_code, authorization_code, claude_cli]
       description: Codex supports browser and device_code. Legacy Claude Code accounts support authorization_code with PKCE and a manual code#state callback; official ones support claude_cli only, where Core runs `claude auth login --claudeai` in the account's config directory, authorization_url is the sign-in page the CLI shows (on a desktop the CLI also opens it and finishes by itself), and the code that page shows is submitted with completeServiceAuthorization. Grok (xai_grok) supports device_code only (RFC 8628 against auth.x.ai). Antigravity supports browser authorization with Google OAuth and a loopback callback. GitHub Copilot (github_copilot) supports device_code only (RFC 8628 against github.com with the OpenCode OAuth app). Factory Droid (factory_droid) supports device_code only (RFC 8628 against WorkOS with the Droid CLI's public client).
+    ACPRouteID:
+      type: string
+      pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+    ACPRelayRoute:
+      type: object
+      required:
+        [id, name, command, args, envKeys, path, available, enabled, revision]
+      properties:
+        managed: { type: boolean }
+        clientId: { type: string }
+        id: { $ref: "#/components/schemas/ACPRouteID" }
+        name: { type: string }
+        command: { type: string }
+        args: { type: array, items: { type: string } }
+        envKeys:
+          type: array
+          description: Names of private environment overrides.
+          items: { type: string }
+        path: { type: string }
+        available: { type: boolean }
+        enabled: { type: boolean }
+        revision: { type: string }
+        probe:
+          type: object
+          required: [state]
+          properties:
+            state:
+              {
+                type: string,
+                enum: [preparing, checking, ok, failed, prepareFailed],
+              }
+            detail: { type: string }
+    ACPRelayCandidate:
+      allOf:
+        - { $ref: "#/components/schemas/ACPRelayRoute" }
+        - type: object
+          required: [clientCommand, clientPath]
+          properties:
+            clientCommand: { type: string }
+            clientPath: { type: string }
+            needsAdapter:
+              type: boolean
+              description: Adding this client will prepare its versioned connection component in the application cache.
+            requiresClient: { type: boolean }
+    ACPRelaySnapshot:
+      type: object
+      required: [instance, agents, candidates, turns]
+      properties:
+        instance: { type: string, enum: [default, dev] }
+        agents:
+          type: array
+          items: { $ref: "#/components/schemas/ACPRelayRoute" }
+        candidates:
+          type: array
+          items: { $ref: "#/components/schemas/ACPRelayCandidate" }
+        turns:
+          type: array
+          items:
+            type: object
+            required:
+              [
+                id,
+                agent,
+                agentName,
+                client,
+                directory,
+                task,
+                state,
+                started,
+                steps,
+              ]
+            properties:
+              id: { type: string }
+              agent: { $ref: "#/components/schemas/ACPRouteID" }
+              agentName: { type: string }
+              client: { type: string }
+              clientId:
+                {
+                  type: string,
+                  description: Canonical caller ID when recognized,
+                }
+              directory: { type: string }
+              task: { type: string }
+              state:
+                {
+                  type: string,
+                  enum: [running, permission, completed, failed, cancelled],
+                }
+              started: { type: string, format: date-time }
+              ended: { type: string, format: date-time }
+              steps:
+                type: array
+                description: The turn's latest tool calls, oldest first.
+                maxItems: 32
+                items:
+                  type: object
+                  required: [id, title, status, time]
+                  properties:
+                    id: { type: string }
+                    title: { type: string }
+                    kind: { type: string }
+                    status:
+                      {
+                        type: string,
+                        description: "ACP tool call status: pending, in_progress, completed or failed.",
+                      }
+                    time: { type: string, format: date-time }
+              permission:
+                type: object
+                required: [id, title, options]
+                properties:
+                  id: { type: string }
+                  title: { type: string }
+                  caller:
+                    type: boolean
+                    description: The delegating client is reviewing this request. Desktop choices stay empty until handoff or expiry.
+                  options:
+                    type: array
+                    items:
+                      type: object
+                      required: [optionId, name, kind]
+                      properties:
+                        optionId: { type: string }
+                        name: { type: string }
+                        kind: { type: string }
     ClaudeCLIStatus:
       type: object
       required:
@@ -10260,6 +10826,12 @@ components:
           type: string
           maxLength: 2000
           description: Defaults to 'Reply with OK.' when omitted or blank.
+        key_id:
+          type: string
+          minLength: 3
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]{3,64}$"
+          description: Optional key slot ID to test on a multi-key HTTP service.
     ServiceTestResult:
       type: object
       additionalProperties: false
@@ -10277,6 +10849,12 @@ components:
       properties:
         service_id:
           $ref: ./protocol-capabilities.schema.json#/$defs/ResourceId
+        key_id:
+          type: string
+          minLength: 3
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]{3,64}$"
+          description: Key slot ID tested when targeting a multi-key HTTP service.
         protocol:
           $ref: "#/components/schemas/ServiceTestProtocol"
         model:

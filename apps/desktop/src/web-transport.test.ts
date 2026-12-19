@@ -55,6 +55,12 @@ describe("web command transport", () => {
       "/services/svc_one/risk/clear",
       "service",
     ],
+    [
+      "clear_service_key_risk",
+      { serviceId: "svc_one", keyId: "key_01" },
+      "/services/svc_one/keys/key_01/clear-risk",
+      "service",
+    ],
   ])("wraps %s with the HTTP ETag", async (command, args, path, wrapper) => {
     respond({ id: "one" }, 200, { ETag: '"v2"' });
     expect(
@@ -504,5 +510,20 @@ describe("web command transport", () => {
       await expect(webInvoke(command, args)).rejects.toThrow();
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("encodes model stats query parameters cleanly", async () => {
+    respond({ model: "openai/gpt-5.2" });
+    await webInvoke("get_model_stats", {
+      model: "openai/gpt-5.2",
+      from: "2026-11-13T00:00:00+08:00",
+      to: "2026-11-14T00:00:00+08:00",
+      timeZone: "Asia/Shanghai",
+      bucket: "hour",
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/control/v1/model-stats?model=openai%2Fgpt-5.2&from=2026-11-13T00%3A00%3A00%2B08%3A00&to=2026-11-14T00%3A00%3A00%2B08%3A00&time_zone=Asia%2FShanghai&bucket=hour",
+      expect.objectContaining({ method: "GET" }),
+    );
   });
 });

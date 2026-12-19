@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -90,11 +91,16 @@ func injectPlaceholderNotice(document *jsonDocument, protocol contract.ProtocolI
 // more depth. A host that already lists it does not need the notice.
 const placeholderSkillName = "redaction-placeholders"
 
-// placeholderSkillListed reports whether the host-generated system channel
-// already offers the placeholder skill. It only reads the channels a client
-// writes itself; user and assistant content may quote the skill name without
-// the skill being loaded, and nothing in the request is modified.
-func placeholderSkillListed(protocol contract.ProtocolID, body []byte) bool {
+// placeholderSkillListed reports whether the host already offers the
+// placeholder skill in the catalog it renders itself. Most hosts write it into
+// the system channel; DeepSeek Harness sends it as a user-role reminder, which
+// only counts when the request comes from that client. Bare mentions of the
+// name, quotations, and other content do not load the skill, and nothing in
+// the request is modified.
+func placeholderSkillListed(client contract.ClientType, protocol contract.ProtocolID, body []byte) bool {
+	if client == contract.ClientDeepSeekHarness {
+		return harnessCatalogListsSkill(protocol, body)
+	}
 	switch protocol {
 	case contract.ProtocolOpenAIResponses, contract.ProtocolOpenAIResponsesCompact:
 		instructions := ojson.GetBytes(body, "instructions")
@@ -181,6 +187,189 @@ func bulletListsSkill(block string) bool {
 		}
 	}
 	return false
+}
+
+// DeepSeek Harness sends its skill catalog as a durable user-role message
+// instead of in the system prompt, and every later catalog replaces all the
+// earlier ones, an empty one included. The host renders a fixed text:
+//
+//	<system-reminder>
+//	<one of harnessCatalogIntros>
+//
+//	<available_skills>
+//	- `name`: description
+//	</available_skills>
+//
+//	<instructions>
+//	</system-reminder>
+//
+// Names are kebab-case. Each description is collapsed onto one line with &,
+// <, and > escaped, so no description can open or close a tag.
+const (
+	harnessCatalogOpen  = "<system-reminder>\n"
+	harnessCatalogClose = "\n</system-reminder>"
+	harnessSkillsOpen   = "\n<available_skills>\n"
+	harnessSkillsClose  = "</available_skills>\n\n"
+	harnessEmptyIntro   = "No skills could be confirmed in this discovery attempt."
+)
+
+var harnessCatalogIntros = []string{
+	"A skill is a reusable set of task-specific instructions. The following skills are available in this session:",
+	harnessEmptyIntro,
+	"The available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session:",
+	"Skill discovery is incomplete. This catalog of currently available skills replaces every earlier available-skills list in this session:",
+}
+
+// harnessCatalogListsSkill reports whether the newest DeepSeek Harness catalog
+// lists the placeholder skill. Only plain text a user turn carries can hold
+// it; an older catalog never speaks for a newer one.
+func harnessCatalogListsSkill(protocol contract.ProtocolID, body []byte) bool {
+	var messages ojson.Result
+	switch protocol {
+	case contract.ProtocolOpenAIResponses, contract.ProtocolOpenAIResponsesCompact:
+		messages = ojson.GetBytes(body, "input")
+	case contract.ProtocolAnthropicMessages, contract.ProtocolOpenAIChat:
+		messages = ojson.GetBytes(body, "messages")
+	case contract.ProtocolGoogleGenerateContent:
+		messages = ojson.GetBytes(body, "contents")
+	default:
+		return false
+	}
+	if !messages.IsArray() {
+		return false
+	}
+	items := messages.Array()
+	for index := len(items) - 1; index >= 0; index-- {
+		texts := userTextBlocks(protocol, items[index])
+		for block := len(texts) - 1; block >= 0; block-- {
+			if catalog, listed := harnessCatalog(texts[block]); catalog {
+				return listed
+			}
+		}
+	}
+	return false
+}
+
+// userTextBlocks returns the plain text blocks of a user turn in order. Tool
+// results, function responses, and thoughts hold what a tool or the model
+// wrote, never the host's catalog.
+func userTextBlocks(protocol contract.ProtocolID, message ojson.Result) []string {
+	if role := message.Get("role"); role.Type != ojson.String || role.Str != "user" {
+		return nil
+	}
+	var texts []string
+	if protocol == contract.ProtocolGoogleGenerateContent {
+		parts := message.Get("parts")
+		if !parts.IsArray() {
+			return nil
+		}
+		for _, part := range parts.Array() {
+			text := part.Get("text")
+			if text.Type == ojson.String && !part.Get("thought").Bool() &&
+				!part.Get("functionResponse").Exists() && !part.Get("function_response").Exists() {
+				texts = append(texts, text.Str)
+			}
+		}
+		return texts
+	}
+	responses := protocol == contract.ProtocolOpenAIResponses || protocol == contract.ProtocolOpenAIResponsesCompact
+	if kind := message.Get("type"); responses && kind.Exists() && (kind.Type != ojson.String || kind.Str != "message") {
+		return nil
+	}
+	content := message.Get("content")
+	if content.Type == ojson.String {
+		return []string{content.Str}
+	}
+	if !content.IsArray() {
+		return nil
+	}
+	for _, block := range content.Array() {
+		kind, text := block.Get("type"), block.Get("text")
+		if kind.Type != ojson.String || text.Type != ojson.String {
+			continue
+		}
+		if kind.Str == "text" || responses && kind.Str == "input_text" {
+			texts = append(texts, text.Str)
+		}
+	}
+	return texts
+}
+
+// harnessCatalog reports whether text claims to be a DeepSeek Harness catalog
+// and, if so, whether it lists the placeholder skill. Only a whole framed block
+// claims it: the text must open with the reminder tag and a known intro line
+// and end with the closing tag. Text before or after the frame, or a frame cut
+// short, makes it a quotation that decides nothing, so the earlier catalog
+// still holds. A framed block decides even when its inside is malformed: it
+// lists nothing, and an older catalog is not consulted in its place. Nested or
+// repeated tags and CRLF line ends never list the skill.
+func harnessCatalog(text string) (catalog, listed bool) {
+	rest, found := strings.CutPrefix(text, harnessCatalogOpen)
+	if !found {
+		return false, false
+	}
+	rest, found = strings.CutSuffix(rest, harnessCatalogClose)
+	if !found {
+		return false, false
+	}
+	intro, rest, _ := strings.Cut(rest, "\n")
+	if !slices.Contains(harnessCatalogIntros, intro) {
+		return false, false
+	}
+	if intro == harnessEmptyIntro || strings.ContainsRune(rest, '\r') {
+		return true, false
+	}
+	rest, found = strings.CutPrefix(rest, harnessSkillsOpen)
+	if !found {
+		return true, false
+	}
+	entries, instructions, found := strings.Cut(rest, harnessSkillsClose)
+	if !found || instructions == "" || strings.Contains(instructions, "<system-reminder>") ||
+		strings.Contains(instructions, "</system-reminder>") ||
+		strings.Contains(instructions, "<available_skills>") ||
+		strings.Contains(instructions, "</available_skills>") {
+		return true, false
+	}
+	for line := range strings.Lines(entries) {
+		name, valid := harnessCatalogEntry(line)
+		if !valid {
+			return true, false
+		}
+		listed = listed || name == placeholderSkillName
+	}
+	return true, listed
+}
+
+// harnessCatalogEntry parses one "- `name`: description\n" line.
+func harnessCatalogEntry(line string) (string, bool) {
+	line, found := strings.CutSuffix(line, "\n")
+	if !found {
+		return "", false
+	}
+	line, found = strings.CutPrefix(line, "- `")
+	if !found {
+		return "", false
+	}
+	name, description, found := strings.Cut(line, "`: ")
+	if !found || !harnessSkillName(name) || strings.ContainsAny(description, "<>\t\v\f") {
+		return "", false
+	}
+	return name, true
+}
+
+// harnessSkillName matches the host's skill name grammar,
+// ^[a-z0-9]+(?:-[a-z0-9]+)*$.
+func harnessSkillName(name string) bool {
+	if name == "" || name[0] == '-' || name[len(name)-1] == '-' || strings.Contains(name, "--") {
+		return false
+	}
+	for index := 0; index < len(name); index++ {
+		if character := name[index]; character != '-' &&
+			(character < 'a' || character > 'z') && (character < '0' || character > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func noticeAlreadyPresent(value string) bool {

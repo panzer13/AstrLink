@@ -1,7 +1,9 @@
 import {
+  availableModels,
   maxPiLimit,
   maxListModels,
   type BuiltinClient,
+  providerModel,
   serviceUsable,
   type ClientCatalogEntry,
   type ClientConfigClient,
@@ -14,7 +16,11 @@ import {
   astrlinkAutoModelId,
   type ModelRedirect,
 } from "./failure-policy-model";
-import { bestConversionTarget, type Service } from "./service-model";
+import {
+  bestConversionTarget,
+  serviceBuiltinModelProtocol,
+  type Service,
+} from "./service-model";
 
 /**
  * The protocol each of the first six clients sends, for their manual
@@ -56,13 +62,19 @@ export function entryTarget(
   service: Service,
   protocol: string,
   engine: ConversionEngineCapability | null | undefined,
+  streaming = false,
 ): string | undefined {
   return bestConversionTarget(
     protocol,
     service.capabilities
-      .filter((row) => !row.convert_to)
+      .filter(
+        (row) =>
+          !row.convert_to &&
+          (!streaming || (row.streaming && row.mode === "native")),
+      )
       .map((row) => row.protocol),
     engine,
+    streaming,
   );
 }
 
@@ -79,6 +91,48 @@ export function supportsEntry(
   );
 }
 
+/** Pi streams every request. A model's upstream format takes precedence over
+ * the entry's conversion, just as it does in the gateway resolver. */
+function supportsStreamingModel(
+  service: Service,
+  model: string,
+  protocol: string,
+  engine: ConversionEngineCapability | null | undefined,
+): boolean {
+  if (!serviceUsable(service)) return false;
+  const pinned =
+    service.model_protocols?.find((row) => row.model === model)?.protocol ??
+    serviceBuiltinModelProtocol(service.kind, model);
+  const reaches = (target: string) =>
+    target === protocol ||
+    Boolean(
+      engine?.available &&
+        engine.edges.some(
+          (edge) =>
+            edge.from === protocol && edge.to === target && edge.streaming,
+        ),
+    );
+  const entries = service.capabilities.filter(
+    (row) => row.protocol === protocol,
+  );
+  if (entries.length)
+    return entries.some(
+      (row) =>
+        row.streaming &&
+        (!pinned || row.mode === "native") &&
+        reaches(pinned ?? row.convert_to ?? protocol),
+    );
+  const target = entryTarget(service, protocol, engine, true);
+  return target !== undefined && reaches(pinned ?? target);
+}
+
+function routedModel(catalog: ModelCatalog, model: string): string {
+  return (
+    catalog.redirects.find((rule) => rule.enabled && rule.from === model)?.to ??
+    model
+  );
+}
+
 /**
  * The service a model reaches through this entry, preferring one that takes
  * the entry already so the existing route is kept.
@@ -88,16 +142,18 @@ export function modelService(
   modelID: string,
   protocol: string,
   engine: ConversionEngineCapability | null | undefined,
+  streaming = false,
 ): Service | undefined {
-  const upstreamModel =
-    catalog.redirects.find(
-      (redirect) => redirect.enabled && redirect.from === modelID,
-    )?.to ?? modelID;
-  const candidates = catalog.services.filter(
-    (service) =>
-      service.models.includes(upstreamModel) &&
-      supportsEntry(service, protocol, engine),
-  );
+  const model = routedModel(catalog, modelID);
+  const candidates = catalog.services.filter((service) => {
+    const upstream = providerModel(service, model);
+    return (
+      upstream !== undefined &&
+      (streaming
+        ? supportsStreamingModel(service, upstream, protocol, engine)
+        : supportsEntry(service, protocol, engine))
+    );
+  });
   return (
     candidates.find((service) => hasEntry(service, protocol)) ?? candidates[0]
   );
@@ -109,10 +165,17 @@ export function requiredEntry(
   modelID: string,
   protocol: string,
   engine: ConversionEngineCapability | null | undefined,
+  streaming = false,
 ): { service: Service; target: string } | undefined {
-  const service = modelService(catalog, modelID.trim(), protocol, engine);
+  const service = modelService(
+    catalog,
+    modelID.trim(),
+    protocol,
+    engine,
+    streaming,
+  );
   if (!service || hasEntry(service, protocol)) return undefined;
-  const target = entryTarget(service, protocol, engine);
+  const target = entryTarget(service, protocol, engine, streaming);
   return target ? { service, target } : undefined;
 }
 
@@ -126,31 +189,24 @@ export function modelCandidates(
   catalog: ModelCatalog,
   protocols: readonly string[],
   engine: ConversionEngineCapability | null | undefined,
+  streaming = false,
 ): string[] {
-  const reaches = (service: Service, model: string) =>
-    protocols.some(
-      (protocol) =>
-        protocolCarries(protocol, model) &&
-        supportsEntry(service, protocol, engine),
-    );
-  const models = [
-    ...catalog.services.flatMap((service) =>
-      service.models.filter((model) => reaches(service, model)),
+  return [
+    ...availableModels(
+      catalog.services,
+      catalog.redirects,
+      (service, model, upstream) =>
+        Boolean(model) &&
+        model !== astrlinkAutoModelId &&
+        protocols.some(
+          (protocol) =>
+            protocolCarries(protocol, model) &&
+            (streaming
+              ? supportsStreamingModel(service, upstream, protocol, engine)
+              : supportsEntry(service, protocol, engine)),
+        ),
     ),
-    ...catalog.redirects
-      .filter(
-        (redirect) =>
-          redirect.enabled &&
-          redirect.from !== astrlinkAutoModelId &&
-          catalog.services.some(
-            (service) =>
-              service.models.includes(redirect.to) &&
-              reaches(service, redirect.from),
-          ),
-      )
-      .map((redirect) => redirect.from),
   ];
-  return [...new Set(models.filter(Boolean))];
 }
 
 /** The protocol a model family speaks natively, if it has one. */
@@ -333,6 +389,8 @@ export function defaultModel(
 /** The model fields as the form holds them. */
 export interface ModelDraft {
   model: string;
+  /** An automatically suggested Pi model follows the entry until the user chooses one. */
+  autoModel: boolean;
   haikuModel: string;
   sonnetModel: string;
   opusModel: string;
@@ -342,6 +400,8 @@ export interface ModelDraft {
   reasoningEffort: string;
   /** Null follows the default list; see `listSelection`. */
   models: string[] | null;
+  defaultProtocol: string;
+  modelProtocols: ReadonlyMap<string, string>;
   contextWindow: string;
   maxTokens: string;
 }
@@ -368,6 +428,7 @@ export function initialDraft(
   const text = (value: number | undefined) => (value ? String(value) : "");
   const draft: ModelDraft = {
     model: current.model ?? "",
+    autoModel: status.client === "pi" && !current.model,
     haikuModel: current.haikuModel ?? "",
     sonnetModel: current.sonnetModel ?? "",
     opusModel: current.opusModel ?? "",
@@ -375,6 +436,10 @@ export function initialDraft(
     subagentModel: current.subagentModel ?? "",
     reasoningEffort: current.reasoningEffort ?? "",
     models: null,
+    defaultProtocol:
+      current.defaultProtocol ??
+      (status.client === "pi" ? builtinClientProtocols.pi : ""),
+    modelProtocols: new Map(Object.entries(current.modelProtocols ?? {})),
     contextWindow: text(current.contextWindow),
     maxTokens: text(current.maxTokens),
   };
@@ -401,10 +466,18 @@ export function listSelection(
 ): string[] {
   if (draft.models) return draft.models;
   const current = status.models.models;
-  if (!current && status.client === "codex")
-    return [
-      ...new Set([draft.model.trim(), ...candidates].filter(Boolean)),
-    ].slice(0, maxListModels);
+  if (!current && (status.client === "codex" || status.client === "pi")) {
+    // Reserve places for explicit Pi overrides even when their models cannot
+    // use the new default entry. The remaining places follow its candidates.
+    const selected = new Set(
+      [draft.model.trim(), ...draft.modelProtocols.keys()].filter(Boolean),
+    );
+    for (const model of candidates) {
+      if (selected.size >= maxListModels) break;
+      if (model) selected.add(model);
+    }
+    return [...selected];
+  }
   if (!current) return [...candidates];
   return catalogKnown
     ? current.filter((model) => candidates.includes(model))
@@ -419,6 +492,30 @@ export function piLimit(text: string): number | null | undefined {
   return tokens >= 1 && tokens <= maxPiLimit ? tokens : null;
 }
 
+export function piModelProtocol(draft: ModelDraft, model: string): string {
+  return draft.modelProtocols.get(model.trim()) ?? draft.defaultProtocol;
+}
+
+/** A selected Pi model whose entry the gateway cannot serve or enable. */
+export function unavailablePiEntry(
+  draft: ModelDraft,
+  list: readonly string[],
+  catalog: ModelCatalog,
+  available: ReadonlySet<string> | null,
+  engine: ConversionEngineCapability | null | undefined,
+): { model: string; protocol: string } | undefined {
+  for (const model of new Set([draft.model.trim(), ...list].filter(Boolean))) {
+    const protocol = piModelProtocol(draft, model);
+    if (
+      !protocolCarries(protocol, model) ||
+      (available?.has(model) &&
+        !modelService(catalog, model, protocol, engine, true))
+    ) {
+      return { model, protocol };
+    }
+  }
+}
+
 /** What keeps a place from being written. */
 export function draftProblem(
   client: ClientConfigClient,
@@ -426,7 +523,7 @@ export function draftProblem(
   list: readonly string[] = draft.models ?? [],
 ): "model" | "limits" | "list" | null {
   if (
-    client === "codex" &&
+    (client === "codex" || client === "pi") &&
     new Set([draft.model.trim(), ...list].filter(Boolean)).size > maxListModels
   )
     return "list";
@@ -462,7 +559,7 @@ export function draftModels(
   }
   if (entry.list)
     models.models =
-      client === "codex"
+      client === "codex" || client === "pi"
         ? [...new Set([model, ...list].filter(Boolean))]
         : [...list];
   if (client === "pi") {
@@ -471,7 +568,14 @@ export function draftModels(
       if (tokens) models[key] = tokens;
     }
   }
-  if (entry.protocols.length > 1) {
+  if (entry.protocols.length > 1 && client === "pi") {
+    models.defaultProtocol = draft.defaultProtocol;
+    const selected = new Set([model, ...list]);
+    const overrides = [...draft.modelProtocols].filter(([id]) =>
+      selected.has(id),
+    );
+    if (overrides.length) models.modelProtocols = Object.fromEntries(overrides);
+  } else if (entry.protocols.length > 1) {
     models.modelProtocols = Object.fromEntries(
       [...new Set([model, ...(models.models ?? [])])]
         .filter(Boolean)

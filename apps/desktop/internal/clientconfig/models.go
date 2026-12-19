@@ -2,6 +2,7 @@ package clientconfig
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,8 +42,9 @@ type Models struct {
 	// output limit its entry for the default model names.
 	ContextWindow *uint64 `json:"contextWindow,omitempty"`
 	MaxTokens     *uint64 `json:"maxTokens,omitempty"`
-	// ModelProtocols is the gateway protocol each model is written with,
-	// one of the client's; a model left out takes the client's first.
+	// DefaultProtocol is the gateway protocol Pi models inherit from their provider.
+	DefaultProtocol string `json:"defaultProtocol,omitempty"`
+	// ModelProtocols overrides the default gateway protocol for individual models.
 	ModelProtocols map[string]string `json:"modelProtocols,omitempty"`
 }
 
@@ -149,23 +151,28 @@ func (m *Models) list(client Client, model string) ([]string, error) {
 	if !client.ListsModels() {
 		return nil, errors.New("this client does not take a model list")
 	}
-	if len(m.Models) > MaxListedModels {
+	if client.ID() != "pi" && len(m.Models) > MaxListedModels {
 		return nil, errors.New("too many models")
 	}
 	var list []string
+	seen := make(map[string]bool)
 	for _, value := range m.Models {
 		value = strings.TrimSpace(value)
 		if value == "" || !ValidModel(value) {
 			return nil, errors.New("invalid models")
 		}
-		if !slices.Contains(list, value) {
+		if !seen[value] {
+			if len(list) == MaxListedModels {
+				return nil, errors.New("too many models")
+			}
+			seen[value] = true
 			list = append(list, value)
 		}
 	}
-	if model != "" && !slices.Contains(list, model) {
+	if model != "" && !seen[model] {
 		list = append([]string{model}, list...)
 	}
-	if client.ID() == "codex" && len(list) > MaxListedModels {
+	if (client.ID() == "codex" || client.ID() == "pi") && len(list) > MaxListedModels {
 		return nil, errors.New("too many models")
 	}
 	return list, nil
@@ -194,8 +201,9 @@ func (m *Models) protocols(client Client) (map[string]string, error) {
 
 // Selection is what one client is written with, checked.
 type Selection struct {
-	Fields []Field
-	List   []string
+	Fields          []Field
+	List            []string
+	DefaultProtocol string
 	// Limits are Pi's limits for the default model.
 	Limits Limits
 	// Protocols is the protocol chosen for each model; see
@@ -213,7 +221,10 @@ func Select(models *Models, client Client) (*Selection, error) {
 	if err != nil {
 		return nil, err
 	}
-	selection := &Selection{Fields: fields, Limits: limits}
+	if models.DefaultProtocol != "" && (client.ID() != "pi" || !slices.Contains(client.Protocols(), models.DefaultProtocol)) {
+		return nil, errors.New("invalid defaultProtocol")
+	}
+	selection := &Selection{Fields: fields, Limits: limits, DefaultProtocol: models.DefaultProtocol}
 	model, _ := selection.Model()
 	if model != "" {
 		if err := client.CheckModel(model); err != nil {
@@ -225,6 +236,13 @@ func Select(models *Models, client Client) (*Selection, error) {
 	}
 	if selection.Protocols, err = models.protocols(client); err != nil {
 		return nil, err
+	}
+	if client.ID() == "pi" {
+		for _, id := range selection.List {
+			if cmp.Or(selection.Protocols[id], selection.DefaultProtocol) == "google.generate_content" && strings.Contains(id, "/") {
+				return nil, fmt.Errorf("Gemini cannot use a model ID containing a slash: %s", id)
+			}
+		}
 	}
 	return selection, nil
 }
@@ -242,13 +260,14 @@ func (s *Selection) Model() (string, bool) {
 // Connection is the connection that writes this selection with token.
 func (s *Selection) Connection(target, tokenID, token, origin string) *Connection {
 	return &Connection{
-		Target:    target,
-		TokenID:   tokenID,
-		Token:     token,
-		Origin:    origin,
-		Models:    s.Fields,
-		List:      s.List,
-		Protocols: s.Protocols,
+		Target:          target,
+		TokenID:         tokenID,
+		Token:           token,
+		Origin:          origin,
+		Models:          s.Fields,
+		List:            s.List,
+		DefaultProtocol: s.DefaultProtocol,
+		Protocols:       s.Protocols,
 	}
 }
 
@@ -267,16 +286,18 @@ func CleanModel(value string) (string, bool) {
 
 // CurrentModels are the models a client's config holds now.
 type CurrentModels struct {
-	Model           *string  `json:"model,omitempty"`
-	HaikuModel      *string  `json:"haikuModel,omitempty"`
-	SonnetModel     *string  `json:"sonnetModel,omitempty"`
-	OpusModel       *string  `json:"opusModel,omitempty"`
-	FableModel      *string  `json:"fableModel,omitempty"`
-	SubagentModel   *string  `json:"subagentModel,omitempty"`
-	ReasoningEffort *string  `json:"reasoningEffort,omitempty"`
-	Models          []string `json:"models,omitempty"`
-	ContextWindow   *uint64  `json:"contextWindow,omitempty"`
-	MaxTokens       *uint64  `json:"maxTokens,omitempty"`
+	DefaultProtocol string            `json:"defaultProtocol,omitempty"`
+	ModelProtocols  map[string]string `json:"modelProtocols,omitempty"`
+	Model           *string           `json:"model,omitempty"`
+	HaikuModel      *string           `json:"haikuModel,omitempty"`
+	SonnetModel     *string           `json:"sonnetModel,omitempty"`
+	OpusModel       *string           `json:"opusModel,omitempty"`
+	FableModel      *string           `json:"fableModel,omitempty"`
+	SubagentModel   *string           `json:"subagentModel,omitempty"`
+	ReasoningEffort *string           `json:"reasoningEffort,omitempty"`
+	Models          []string          `json:"models,omitempty"`
+	ContextWindow   *uint64           `json:"contextWindow,omitempty"`
+	MaxTokens       *uint64           `json:"maxTokens,omitempty"`
 }
 
 // Set sets a model field by its camelCase name; another name sets the
@@ -306,6 +327,8 @@ func Some[T any](value T) *T { return &value }
 // ModelDetails is what AstrLink writes into a client's entry for a model
 // besides its id.
 type ModelDetails struct {
+	// GeminiValidatedRejected is scoped to the selected token's routes.
+	GeminiValidatedRejected bool
 	// CodexCatalog is the upstream declaration for this routed model, when available.
 	CodexCatalog   json.RawMessage
 	ReasoningKnown bool
@@ -314,6 +337,7 @@ type ModelDetails struct {
 	// keeps Pi's default range.
 	Reasoning     []string
 	HasReasoning  bool
+	Input         []string // Official input kinds for the routed model.
 	ContextWindow *uint64
 	MaxTokens     *uint64
 }
@@ -351,6 +375,7 @@ func detailsOf(metadata json.RawMessage) ModelDetails {
 		return &n
 	}
 	var details ModelDetails
+	_ = json.Unmarshal(fields["input"], &details.Input)
 	var reasoning *bool
 	if json.Unmarshal(fields["reasoning"], &reasoning) == nil && reasoning != nil {
 		details.ReasoningKnown = true
@@ -396,5 +421,28 @@ func selectionDetails(ctx context.Context, gateway Gateway, client Client, selec
 	if client.ListsModels() {
 		officialDetails(ctx, gateway, selection.List, known)
 	}
-	return catalogFor(selection, known), nil
+	catalog := catalogFor(selection, known)
+	if client.ID() != "pi" {
+		return catalog, nil
+	}
+	var gemini []string
+	for _, id := range selection.List {
+		if cmp.Or(selection.Protocols[id], selection.DefaultProtocol) == "google.generate_content" {
+			gemini = append(gemini, id)
+		}
+	}
+	if len(gemini) == 0 {
+		return catalog, nil
+	}
+	rejected, err := gateway.GeminiValidatedRejections(ctx, tokenID, gemini)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Gemini tool compatibility is unavailable: %v\n", err)
+		return catalog, ctx.Err()
+	}
+	for _, id := range rejected {
+		entry := catalog[id]
+		entry.GeminiValidatedRejected = true
+		catalog[id] = entry
+	}
+	return catalog, nil
 }

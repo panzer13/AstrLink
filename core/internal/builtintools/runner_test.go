@@ -67,6 +67,78 @@ func decode(t *testing.T, raw string) Object {
 	return body
 }
 
+func TestWebSearchCitationTitles(t *testing.T) {
+	const address = "https://example.com/reference"
+	for _, tc := range []struct {
+		name, label, want string
+		sources           []Object
+	}{
+		{"source title", "参考", "Reference", []Object{{"url": address, "title": "Reference"}, {"url": address}}},
+		{"missing title", "官方命令参考", "官方命令参考", []Object{{"url": address}}},
+		{"null title", "参考", "参考", []Object{{"url": address, "title": nil}}},
+		{"non-string title", "参考", "参考", []Object{{"url": address, "title": 42}}},
+		{"blank title", " 参考 ", "参考", []Object{{"url": address, "title": "  "}}},
+		{"blank label", " ", address, []Object{{"url": address}}},
+		{"empty label", "", address, []Object{{"url": address}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const prefix = "用 `[` 开始数组。参见🔎 "
+			link := "[" + tc.label + "](" + address + ")"
+			item := addCitations(message(prefix+link+" 和 [其他](https://example.com/other)"), tc.sources)
+			part := Map(Array(item["content"])[0])
+			annotations := Array(part["annotations"])
+			if len(annotations) != 1 {
+				t.Fatalf("got %v, want one citation for the retrieved source", annotations)
+			}
+			a := Map(annotations[0])
+			if a["title"] != tc.want || a["url"] != address || a["type"] != "url_citation" ||
+				a["start_index"] != len([]rune(prefix)) || a["end_index"] != len([]rune(prefix+link)) {
+				t.Fatalf("got citation %v, want title %q spanning %q", a, tc.want, link)
+			}
+		})
+	}
+}
+
+func TestToolDefinitionsStableWithClientNameCollisions(t *testing.T) {
+	settings := &contract.BuiltinTools{WebSearch: contract.BuiltinTool{Enabled: true, Backend: "upstream", ServiceID: "service_search", Model: "search"}, ImageGeneration: toolConfig()}
+	tools := []any{
+		Object{"type": "web_search_preview"}, Object{"type": "image_generation"},
+		Object{"type": "function", "name": "tool_web_search"},
+		Object{"type": "custom", "name": "tool_web_search_1"},
+		Object{"type": "namespace", "name": "client", "tools": []any{Object{"type": "function", "name": "tool_web_search_2"}}},
+	}
+	input := Object{"model": "main", "input": "hello", "tools": tools, "tool_choice": Object{
+		"type": "allowed_tools", "tools": []any{Object{"type": "web_search_preview"}, tools[2]},
+	}}
+	var previous string
+	runner := Runner{Store: &Store{}, Model: func(_ context.Context, body Object) (Object, error) {
+		current := Text(body)
+		if previous != "" && current != previous {
+			t.Fatal("identical client turns produced different upstream requests")
+		}
+		previous = current
+		defs := Array(body["tools"])
+		choice := Array(Map(body["tool_choice"])["tools"])
+		if Map(defs[0])["name"] != "tool_web_search_3" || Map(defs[1])["name"] != "tool_image_generation" ||
+			Map(choice[0])["name"] != Map(defs[0])["name"] || Text(choice[1]) != Text(tools[2]) {
+			t.Fatal(defs, choice)
+		}
+		// These calls belong to the client even though their names look local.
+		return modelResponse(Object{"type": "function_call", "name": "tool_web_search", "call_id": "call_client"},
+			Object{"type": "function_call", "namespace": "client", "name": "tool_web_search_2", "call_id": "call_namespaced"}), nil
+	}}
+	for range 2 {
+		w := httptest.NewRecorder()
+		if err := runner.Run(t.Context(), w, "p", input, settings); err != nil {
+			t.Fatal(err)
+		}
+		resp := decode(t, w.Body.String())
+		if Text(resp["tools"]) != Text(tools) || len(Array(resp["output"])) != 2 {
+			t.Fatal(resp)
+		}
+	}
+}
+
 func TestSearchLoopAndContinuation(t *testing.T) {
 	settings := &contract.BuiltinTools{WebSearch: toolConfig()}
 	var requests int
@@ -127,6 +199,79 @@ func TestSearchLoopAndContinuation(t *testing.T) {
 	}
 }
 
+func TestReplayPreservesParallelToolRounds(t *testing.T) {
+	settings := &contract.BuiltinTools{WebSearch: toolConfig()}
+	searches := 0
+	runner := Runner{Store: &Store{}, Executor: Executor{Secrets: testSecrets{}, Client: testClient(t, func(*http.Request) Object {
+		searches++
+		return Object{"results": []any{Object{"url": "https://example.com", "content": fmt.Sprintf("result %d", searches)}}}
+	})}}
+	var requests []Object
+	runner.Model = func(_ context.Context, body Object) (Object, error) {
+		requests = append(requests, Clone(body))
+		search := func(query string) Object {
+			return generatedCall(body, Object{"action": "search", "query": query})
+		}
+		switch len(requests) {
+		case 1:
+			return modelResponse(search("one"), search("two")), nil
+		case 2:
+			// No public message separates this round from the previous two calls.
+			return modelResponse(search("three")), nil
+		default:
+			return modelResponse(message("done")), nil
+		}
+	}
+	run := func(previous string, input ...any) Object {
+		body := Object{"model": "main", "input": input, "prompt_cache_key": "session", "tools": []any{Object{"type": "web_search"}}}
+		if previous != "" {
+			body["previous_response_id"] = previous
+		}
+		w := httptest.NewRecorder()
+		if err := runner.Run(t.Context(), w, "p", body, settings); err != nil {
+			t.Fatal(err)
+		}
+		return decode(t, w.Body.String())
+	}
+	start := Object{"role": "user", "content": "search"}
+	next := Object{"role": "user", "content": "explain"}
+	first := run("", start)
+	output := Array(first["output"])
+	if len(requests) != 3 || len(output) != 4 {
+		t.Fatalf("model calls = %d, output = %v", len(requests), output)
+	}
+	want := Array(requests[2]["input"])
+	if len(want) != 7 || Map(want[2])["type"] != "function_call" || Map(want[3])["type"] != "function_call_output" {
+		t.Fatalf("expected both parallel calls before their results: %v", want)
+	}
+	run(String(first["id"]), next)
+	history := append([]any{start}, output...)
+	history = append(history, next)
+	run("", history...)
+	run("", history...) // the replayed response now owns the item index
+	for i, body := range requests[3:] {
+		items := Array(body["input"])
+		if len(items) != len(want)+2 || Text(items[:len(want)]) != Text(want) {
+			t.Fatalf("continuation %d changed the original prefix: %s", i, Text(items))
+		}
+		if Text(body) != Text(requests[3]) {
+			t.Fatalf("continuation %d differed from previous_response_id", i)
+		}
+	}
+	// A single item reference must not recover its omitted sibling's private data.
+	run("", Object{"type": "item_reference", "id": Map(output[0])["id"]}, next)
+	if got := requests[len(requests)-1]["input"]; Text(got) != Text([]any{want[1], want[3], next}) {
+		t.Fatalf("partial replay = %v", got)
+	}
+	run("", output[0], next, output[1])
+	if got := requests[len(requests)-1]["input"]; Text(got) != Text([]any{want[1], want[3], next, want[2], want[4]}) {
+		t.Fatalf("tool result moved past an inserted user message: %v", got)
+	}
+	if searches != 3 {
+		t.Fatalf("replay executed additional searches: %d", searches)
+	}
+}
+
 func TestMixedClientToolAndSSE(t *testing.T) {
 	rounds := 0
 	executorCalls := 0
@@ -151,16 +296,30 @@ func TestMixedClientToolAndSSE(t *testing.T) {
 		t.Fatal("private function leaked or client function disappeared")
 	}
 	previous := -1
+	var response Object
 	for _, line := range strings.Split(w.Body.String(), "\n") {
 		if !strings.HasPrefix(line, "data: ") {
 			continue
 		}
 		event := decode(t, strings.TrimPrefix(line, "data: "))
+		if event["type"] == "response.completed" {
+			response = Map(event["response"])
+		}
 		n := int(event["sequence_number"].(float64))
 		if n != previous+1 {
 			t.Fatal("event sequence", n, previous)
 		}
 		previous = n
+	}
+	result := Object{"type": "function_call_output", "call_id": "call_client", "output": "file contents"}
+	continuation, err := runner.Store.Prepare("p", Object{"model": "main", "previous_response_id": response["id"], "input": []any{result}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := append([]any{Object{"role": "user", "content": input["input"]}}, Array(response["output"])...)
+	replay, err := runner.Store.Prepare("p", Object{"model": "main", "input": append(history, result)})
+	if err != nil || Text(replay.History) != Text(continuation.History) {
+		t.Fatalf("mixed tool replay = %v, want %v, error = %v", replay.History, continuation.History, err)
 	}
 }
 
@@ -418,6 +577,102 @@ func TestStateExpiryAndBudget(t *testing.T) {
 	state.History = []any{strings.Repeat("x", 1000)}
 	if store.Put("a", "large", state) == nil {
 		t.Fatal("oversized state retained")
+	}
+}
+
+func TestReplayPublicSearchWithoutPrivateState(t *testing.T) {
+	const id = "ws_tool_old"
+	store := &Store{}
+	private := State{Model: "main", ServiceID: "private-provider", Replacements: map[string][]any{id: {Object{"output": "private result"}}}}
+	if err := store.Put("owner", "resp_tool_old", private); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []Object{
+		{"type": "search", "query": "docs", "sources": []any{Object{"type": "url", "url": "https://example.com/docs"}}},
+		{"type": "open_page", "url": "https://example.com/docs"},
+		{"type": "find_in_page", "url": "https://example.com/docs", "pattern": "install"},
+	} {
+		item := Object{"type": "web_search_call", "id": id, "status": "completed", "action": action}
+		state, err := store.Prepare("reader", Object{"model": "main", "input": []any{item}})
+		if err != nil || len(state.History) != 2 || state.ServiceID != "" || len(state.Replacements) != 0 ||
+			len(state.Sources) != 1 || state.Sources[0]["url"] != "https://example.com/docs" {
+			t.Fatalf("public replay: state=%v err=%v", state, err)
+		}
+		call, output := Map(state.History[0]), Map(state.History[1])
+		again, err := store.Prepare("reader", Object{"model": "main", "input": []any{item}})
+		if err != nil || Text(again.History) != Text(state.History) {
+			t.Fatalf("public replay changed across turns: %v", err)
+		}
+		conflict, err := store.Prepare("reader", Object{"model": "main",
+			"tools": []any{Object{"type": "function", "name": "tool_web_search"}},
+			"input": []any{item, Object{"type": "function_call", "name": "client", "call_id": call["call_id"]}}})
+		if err != nil || Map(conflict.History[0])["name"] != "tool_web_search_1" || Map(conflict.History[0])["call_id"] == call["call_id"] {
+			t.Fatalf("public replay collided with a client call: %v %v", conflict.History, err)
+		}
+		args := decode(t, String(call["arguments"]))
+		result := decode(t, String(output["output"]))
+		if call["type"] != "function_call" || output["type"] != "function_call_output" || String(call["call_id"]) == "" ||
+			call["call_id"] != output["call_id"] || result["status"] != "completed" || args["sources"] != nil ||
+			Text(result["sources"]) != Text(action["sources"]) {
+			t.Fatalf("unexpected replayed pair: %v, %v", call, output)
+		}
+		wantVerb := map[string]string{"search": "search", "open_page": "open", "find_in_page": "find"}[String(action["type"])]
+		if args["action"] != wantVerb {
+			t.Fatalf("recovered arguments = %v, want action %q", args, wantVerb)
+		}
+		for _, key := range []string{"query", "url", "pattern"} {
+			if args[key] != action[key] {
+				t.Fatalf("recovered argument %s = %v, want %v", key, args[key], action[key])
+			}
+		}
+	}
+	for _, item := range []Object{
+		{"type": "item_reference", "id": id},
+		{"type": "web_search_call", "id": id, "status": "completed"},
+		{"type": "web_search_call", "id": id, "status": "in_progress", "action": Object{"type": "search", "query": "docs"}},
+		{"type": "image_generation_call", "id": "ig_tool_old", "status": "completed"},
+	} {
+		if _, err := store.Prepare("reader", Object{"model": "main", "input": []any{item}}); !errors.Is(err, ErrStateUnavailable) {
+			t.Fatalf("unresolved item %v: %v", item, err)
+		}
+	}
+}
+
+func TestReplayPublicSearchAfterChangingRoute(t *testing.T) {
+	const id = "ws_tool_old"
+	const page = "https://example.com/docs"
+	item := Object{"type": "web_search_call", "id": id, "status": "completed", "action": Object{"type": "open_page", "url": page}}
+	for _, tc := range []struct{ name, oldModel, oldService string }{
+		{"model changed", "other-model", "current-provider"},
+		{"provider changed", "current-model", "other-provider"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &Store{}
+			old := State{Model: tc.oldModel, ServiceID: tc.oldService, Replacements: map[string][]any{
+				id: {"private search result"}, "ig_tool_old": {"private image"},
+			}}
+			if err := store.Put("user", "resp_tool_old", old); err != nil {
+				t.Fatal(err)
+			}
+			active := State{Model: "current-model", ServiceID: "current-provider", Replacements: map[string][]any{"ws_tool_current": {"current result"}}, Sources: []Object{{"url": "https://example.com/current"}}}
+			if err := store.Put("user", "resp_tool_current", active); err != nil {
+				t.Fatal(err)
+			}
+			prepare := func(input ...any) (State, error) {
+				return store.Prepare("user", Object{"model": active.Model, "previous_response_id": "resp_tool_current", "input": input})
+			}
+			state, err := prepare(item, Object{"type": "item_reference", "id": "ws_tool_current"})
+			if err != nil || len(state.History) != 3 || state.ServiceID != active.ServiceID || state.Model != active.Model ||
+				Map(state.History[0])["type"] != "function_call" || state.History[2] != "current result" ||
+				len(state.Sources) != 2 || state.Sources[1]["url"] != page || strings.Contains(Text(state), "private") {
+				t.Fatalf("replayed state = %+v, error = %v", state, err)
+			}
+			for _, reference := range []Object{{"id": id, "type": "item_reference"}, {"id": "ig_tool_old", "type": "image_generation_call", "status": "completed"}} {
+				if _, err := prepare(reference); err == nil {
+					t.Fatalf("accepted private replay %+v", reference)
+				}
+			}
+		})
 	}
 }
 

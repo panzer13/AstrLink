@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,14 +32,14 @@ func TestModelMetadataFollowsRoutingAndPriceBindings(t *testing.T) {
 		Prices: []pricing.Price{{Provider: "moonshotai", Model: "kimi-k3", Expression: `tier("standard",p * 1 + c * 4)`}},
 		Models: []modelmeta.Model{
 			{Provider: "moonshotai", Model: "kimi-k3", Reasoning: true, ReasoningLevels: []string{"low", "high", "max"}, Input: []string{}},
-			{Provider: "moonshotai", Model: "kimi-k2.7-code", Reasoning: true, ReasoningLevels: []string{}, Input: []string{}},
-			{Provider: "openai", Model: "gpt-5.6", Reasoning: true, ReasoningLevels: []string{"none", "high"}, ContextTokens: 1050000, Input: []string{"text"}},
+			{Provider: "moonshotai", Model: "kimi-k2.7-code", Reasoning: true, ReasoningLevels: []string{}, Input: []string{"text"}},
+			{Provider: "openai", Model: "gpt-5.6", Reasoning: true, ReasoningLevels: []string{"none", "high"}, ContextTokens: 1050000, Input: []string{"text", "image"}},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := createServiceForTest(t, handler, `{"name":"Kimi","kind":"kimi_coding","http":{"base_url":"https://api.kimi.ai/coding","auth":{"scheme":"none"}},"models":["kimi-for-coding","kimi-k3"],"capabilities":[{"protocol":"anthropic.messages","mode":"native","streaming":true}]}`)
+	service := createServiceForTest(t, handler, `{"name":"Kimi","kind":"kimi_coding","http":{"base_url":"https://api.kimi.ai/coding","auth":{"scheme":"none"}},"models":["kimi-for-coding","kimi-k3"],"capabilities":[{"protocol":"anthropic.messages","mode":"native","streaming":true},{"protocol":"openai.responses","mode":"native","streaming":false}]}`)
 	config := `{"provider":"moonshotai","bindings":{"kimi-for-coding":{"provider":"moonshotai","model":"kimi-k2.7-code"}},"billing_day":1,"time_zone":"UTC"}`
 	if r := accessTokenRequest(t, handler, "PUT", PricingPath+"/services/"+string(service.ID), "application/json", config); r.Code != 200 {
 		t.Fatalf("%d %s", r.Code, r.Body)
@@ -75,14 +76,23 @@ func TestModelMetadataFollowsRoutingAndPriceBindings(t *testing.T) {
 	if r := accessTokenRequest(t, handler, "PUT", PricingPath+"/services/"+string(other.ID), "application/json", `{"provider":"openai","bindings":{"kimi-for-coding":{"provider":"openai","model":"gpt-5.6"}},"billing_day":1,"time_zone":"UTC"}`); r.Code != 200 {
 		t.Fatalf("%d %s", r.Code, r.Body)
 	}
+	order, err := store.GetServiceOrder(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateServiceOrder(ctx, contract.ServiceOrder{ServiceIDs: []contract.ServiceID{service.ID, other.ID}}, order.ETag); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		id      contract.AccessTokenID
 		allowed []contract.ServiceID
 		want    string
+		input   []string
 	}{
-		{"token_first", []contract.ServiceID{service.ID}, "kimi-k2.7-code"},
-		{"token_second", []contract.ServiceID{other.ID}, "gpt-5.6"},
-		{"token_empty", []contract.ServiceID{}, ""},
+		{"token_first", []contract.ServiceID{service.ID}, "kimi-k2.7-code", nil},
+		{"token_second", []contract.ServiceID{other.ID}, "gpt-5.6", []string{"text", "image"}},
+		{"token_both", []contract.ServiceID{service.ID, other.ID}, "gpt-5.6", []string{"text", "image"}},
+		{"token_empty", []contract.ServiceID{}, "", nil},
 	} {
 		tokens.tokens = append(tokens.tokens, accesstoken.Token{ID: tc.id, Services: contract.AccessTokenServices{Scope: contract.AccessTokenServicesSelected, ServiceIDs: tc.allowed}})
 		input, _ := json.Marshal(map[string]any{"token_id": tc.id, "models": []string{"pi-coder", "unknown"}})
@@ -90,6 +100,9 @@ func TestModelMetadataFollowsRoutingAndPriceBindings(t *testing.T) {
 		var entries map[string]modelmeta.Model
 		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &entries) != nil || entries["pi-coder"].Model != tc.want {
 			t.Fatalf("scoped metadata: %d %s", r.Code, r.Body)
+		}
+		if !slices.Equal(entries["pi-coder"].Input, tc.input) {
+			t.Fatalf("input for %s = %v, want %v", tc.id, entries["pi-coder"].Input, tc.input)
 		}
 		if _, ok := entries["unknown"]; ok {
 			t.Fatal("invented unknown model")
@@ -99,4 +112,131 @@ func TestModelMetadataFollowsRoutingAndPriceBindings(t *testing.T) {
 		t.Fatalf("unknown token: %d", r.Code)
 	}
 
+}
+
+func TestModelMetadataResolvesGroupedIDsForMagpieAndUnboundModels(t *testing.T) {
+	ctx := context.Background()
+	store, err := openControlTestStore(t, ctx, filepath.Join(t.TempDir(), "grouped-metadata.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	tokens := &fakeAccessTokenManager{}
+	handler, err := NewWithDependencies(contract.DefaultVersionResponse("test", "test"), Dependencies{
+		AccessTokenManager: tokens,
+		ServiceStore:       store,
+		RequestRecords:     store,
+		ControlToken:       testControlToken,
+		PricingStore:       store,
+		PricingManager:     pricing.NewManager(store, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.SavePricingCatalog(ctx, pricing.Catalog{
+		Version:     "v1",
+		ActivatedAt: time.Now().UTC(),
+		Prices:      []pricing.Price{{Provider: "anthropic", Model: "claude-sonnet-5", Expression: `tier("standard",p * 3 + c * 15)`}},
+		Models: []modelmeta.Model{
+			{
+				Provider:        "anthropic",
+				Model:           "claude-sonnet-5",
+				Reasoning:       true,
+				ReasoningLevels: []string{"none", "low", "medium", "high"},
+				ContextTokens:   200000,
+				OutputTokens:    64000,
+				Input:           []string{"text", "image"},
+			},
+			{
+				Provider:        "openai",
+				Model:           "gpt-5.6",
+				Reasoning:       true,
+				ReasoningLevels: []string{"none", "high"},
+				ContextTokens:   1050000,
+				OutputTokens:    128000,
+				Input:           []string{"text", "image"},
+			},
+			{
+				Provider:        "deepseek",
+				Model:           "deepseek-chat",
+				Reasoning:       false,
+				ReasoningLevels: []string{},
+				ContextTokens:   128000,
+				OutputTokens:    8192,
+				Input:           []string{"text"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Magpie service with no custom pricing config yet: DefaultConfig("magpie")
+	// has Provider == "" and Bindings == {}, so grouped IDs resolve via the
+	// bare catalog model name.
+	magpie := createServiceForTest(t, handler, `{
+		"name":"Magpie",
+		"kind":"magpie",
+		"http":{"base_url":"http://127.0.0.1:3425","auth":{"scheme":"bearer"}},
+		"models":["auto/claude-sonnet-5","auto/deepseek-chat"],
+		"capabilities":[
+			{"protocol":"anthropic.messages","mode":"native","streaming":true},
+			{"protocol":"openai.chat","mode":"native","streaming":true},
+			{"protocol":"openai.responses","mode":"native","streaming":true}
+		]
+	}`)
+
+	for _, tc := range []struct {
+		query        string
+		wantProvider string
+		wantModel    string
+		wantContext  int64
+		wantOutput   int64
+		wantInput    []string
+	}{
+		// Served by Magpie without any custom pricing config.
+		{"auto%2Fclaude-sonnet-5", "anthropic", "claude-sonnet-5", 200000, 64000, []string{"text", "image"}},
+		{"auto%2Fdeepseek-chat", "deepseek", "deepseek-chat", 128000, 8192, []string{"text"}},
+		// Not listed on any service: falls back to unbound catalog resolution.
+		{"auto%2Fgpt-5.6", "openai", "gpt-5.6", 1050000, 128000, []string{"text", "image"}},
+	} {
+		r := accessTokenRequest(t, handler, "GET", ModelMetadataPath+"?model="+tc.query, "", "")
+		var got modelmeta.Model
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &got) != nil {
+			t.Fatalf("%s: %d %s", tc.query, r.Code, r.Body)
+		}
+		if got.Provider != tc.wantProvider || got.Model != tc.wantModel ||
+			got.ContextTokens != tc.wantContext || got.OutputTokens != tc.wantOutput ||
+			!slices.Equal(got.Input, tc.wantInput) {
+			t.Fatalf("%s: got %+v", tc.query, got)
+		}
+	}
+
+	if r := accessTokenRequest(t, handler, "GET", ModelMetadataPath+"?model=auto%2Fno-such-model", "", ""); r.Code != 404 {
+		t.Fatalf("unknown grouped model: %d %s", r.Code, r.Body)
+	}
+
+	// Token-scoped resolve also preserves input modalities for grouped models
+	// routed through Magpie.
+	tokens.tokens = append(tokens.tokens, accesstoken.Token{
+		ID:       "token_magpie",
+		Services: contract.AccessTokenServices{Scope: contract.AccessTokenServicesSelected, ServiceIDs: []contract.ServiceID{magpie.ID}},
+	})
+	payload, _ := json.Marshal(map[string]any{
+		"token_id": "token_magpie",
+		"models":   []string{"auto/claude-sonnet-5", "auto/deepseek-chat", "auto/no-such-model"},
+	})
+	r := accessTokenRequest(t, handler, "POST", ModelMetadataPath+"/resolve", "application/json", string(payload))
+	var entries map[string]modelmeta.Model
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &entries) != nil {
+		t.Fatalf("resolve grouped models: %d %s", r.Code, r.Body)
+	}
+	if !slices.Equal(entries["auto/claude-sonnet-5"].Input, []string{"text", "image"}) {
+		t.Fatalf("auto/claude-sonnet-5 input = %v, want [text image]", entries["auto/claude-sonnet-5"].Input)
+	}
+	if !slices.Equal(entries["auto/deepseek-chat"].Input, []string{"text"}) {
+		t.Fatalf("auto/deepseek-chat input = %v, want [text]", entries["auto/deepseek-chat"].Input)
+	}
+	if _, ok := entries["auto/no-such-model"]; ok {
+		t.Fatalf("invented unknown grouped model: %+v", entries["auto/no-such-model"])
+	}
 }

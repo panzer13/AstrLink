@@ -18,7 +18,10 @@ import {
   type UsageWindow,
 } from "./usage-range";
 
-const totalKeys = Object.keys(emptyUsageTotals());
+const sampleKeys = ["cache_sample_input_tokens", "cache_sample_read_tokens"];
+const totalKeys = Object.keys(emptyUsageTotals()).filter(
+  (key) => !sampleKeys.includes(key),
+);
 const statusKeys = Object.keys(emptyUsageStatusCounts());
 
 function objectAt(value: unknown, keys: string[]): Record<string, unknown> {
@@ -42,10 +45,34 @@ function count(value: unknown): number {
   return value as number;
 }
 
+function totalsObjectAt(
+  value: unknown,
+  extra: string[] = [],
+): Record<string, unknown> {
+  // Older cores returned raw cache counts without a sample denominator.
+  const hasSamples =
+    value &&
+    typeof value === "object" &&
+    sampleKeys.some((key) => Object.hasOwn(value, key));
+  return objectAt(value, [
+    ...extra,
+    ...totalKeys,
+    ...(hasSamples ? sampleKeys : []),
+  ]);
+}
+
 function totalsAt(object: Record<string, unknown>): UsageTotals {
-  return Object.fromEntries(
-    totalKeys.map((key) => [key, count(object[key])]),
-  ) as unknown as UsageTotals;
+  const totals = emptyUsageTotals();
+  for (const key of Object.keys(totals) as (keyof UsageTotals)[]) {
+    if (Object.hasOwn(object, key)) totals[key] = count(object[key]);
+  }
+  if (
+    totals.cache_sample_read_tokens > totals.cache_sample_input_tokens ||
+    totals.cache_sample_input_tokens > totals.input_tokens
+  ) {
+    throw new Error("Invalid cache usage sample");
+  }
+  return totals;
 }
 
 function arrayAt(value: unknown): unknown[] {
@@ -60,9 +87,8 @@ function groupsAt(value: unknown): UsageGroup[] {
       value !== null &&
       typeof value === "object" &&
       Object.hasOwn(value, "performance");
-    const object = objectAt(value, [
+    const object = totalsObjectAt(value, [
       "id",
-      ...totalKeys,
       ...(hasPerformance ? ["performance"] : []),
     ]);
     const id = object.id;
@@ -246,12 +272,25 @@ function routesAt(value: unknown): UsageRoute[] {
   });
 }
 
+const performanceTimingKeys = [
+  "average_ttft_ms",
+  "average_latency_ms",
+  "ttft_samples",
+  "latency_samples",
+];
+
 export function parseUsagePerformance(value: unknown): ServicePerformance {
+  // Older cores returned cache and speed metrics without TTFT or latency.
+  const hasTiming =
+    value !== null &&
+    typeof value === "object" &&
+    performanceTimingKeys.some((key) => Object.hasOwn(value, key));
   const object = objectAt(value, [
     "cache_hit_rate",
     "output_tokens_per_second",
     "cache_samples",
     "speed_samples",
+    ...(hasTiming ? performanceTimingKeys : []),
   ]);
   const rate = (
     value: unknown,
@@ -272,7 +311,7 @@ export function parseUsagePerformance(value: unknown): ServicePerformance {
   };
   const cache_samples = count(object.cache_samples);
   const speed_samples = count(object.speed_samples);
-  return {
+  const base: ServicePerformance = {
     cache_samples,
     speed_samples,
     cache_hit_rate: rate(object.cache_hit_rate, cache_samples, 1),
@@ -280,6 +319,16 @@ export function parseUsagePerformance(value: unknown): ServicePerformance {
       object.output_tokens_per_second,
       speed_samples,
     ),
+  };
+  if (!hasTiming) return base;
+  const ttft_samples = count(object.ttft_samples);
+  const latency_samples = count(object.latency_samples);
+  return {
+    ...base,
+    ttft_samples,
+    latency_samples,
+    average_ttft_ms: rate(object.average_ttft_ms, ttft_samples),
+    average_latency_ms: rate(object.average_latency_ms, latency_samples),
   };
 }
 
@@ -302,7 +351,7 @@ export function parseUsageSummary(
     "scanned_records",
   ]);
   const summary = emptyUsageSummary(window);
-  summary.totals = totalsAt(objectAt(object.totals, totalKeys));
+  summary.totals = totalsAt(totalsObjectAt(object.totals));
   summary.scanned_records = count(object.scanned_records);
   const statuses = objectAt(object.status_counts, statusKeys);
   for (const key of statusKeys) {
@@ -340,10 +389,9 @@ export function parseUsageSummary(
     );
     const seen = new Set<string>();
     for (const value of arrayAt(raw)) {
-      const bucket = objectAt(value, [
+      const bucket = totalsObjectAt(value, [
         "date",
         ...(hourly ? ["hour"] : []),
-        ...totalKeys,
       ]);
       if (
         typeof bucket.date !== "string" ||

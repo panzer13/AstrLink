@@ -55,6 +55,7 @@ import {
   listAccessTokens,
   listAccessTokenUsage,
   getImageCompressionTotals,
+  getModelStats,
   getPrivacySummary,
   getUsageSummary,
   listPrivacyModelInstallations,
@@ -71,6 +72,7 @@ import {
   updatePrivacyPolicy,
   beginServiceAuthorization,
   cancelServiceAuthorization,
+  clearServiceKeyRisk,
   clearServiceRisk,
   listServiceRiskEvents,
   logoutService,
@@ -445,6 +447,60 @@ describe("desktop bridge contract", () => {
       scanned_records: 0,
     });
     expect(invokeMock).toHaveBeenCalledTimes(4);
+  });
+  it("asks Core for model stats, pads buckets, shares in-flight reads, and checks model match", async () => {
+    const hourWindow = resolveUsageWindow("1d", new Date(2026, 8, 19, 23));
+    const empty = {
+      model: "claude-sonnet-4",
+      totals: emptyUsageTotals(),
+      status_counts: emptyUsageStatusCounts(),
+      performance: {
+        cache_hit_rate: null,
+        output_tokens_per_second: null,
+        average_ttft_ms: null,
+        average_latency_ms: null,
+        cache_samples: 0,
+        speed_samples: 0,
+        ttft_samples: 0,
+        latency_samples: 0,
+      },
+      by_day: [],
+      by_hour: [],
+      by_service: [],
+      by_client: [],
+      scanned_records: 0,
+    };
+    invokeMock.mockResolvedValue(empty);
+    const first = getModelStats("claude-sonnet-4", hourWindow);
+    const second = getModelStats("claude-sonnet-4", hourWindow);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith("get_model_stats", {
+      model: "claude-sonnet-4",
+      from: hourWindow.from,
+      to: hourWindow.to,
+      timeZone: hourWindow.time_zone,
+      bucket: "hour",
+    });
+    const [result] = await Promise.all([first, second]);
+    expect(result.model).toBe("claude-sonnet-4");
+    expect(result.by_hour).toHaveLength(24);
+
+    const weekWindow = resolveUsageWindow("7d", new Date(2026, 8, 19, 12));
+    const weekly = await getModelStats("claude-sonnet-4", weekWindow);
+    expect(invokeMock).toHaveBeenLastCalledWith("get_model_stats", {
+      model: "claude-sonnet-4",
+      from: weekWindow.from,
+      to: weekWindow.to,
+      timeZone: weekWindow.time_zone,
+      bucket: "day",
+    });
+    expect(weekly.by_day).toHaveLength(7);
+    expect(weekly.by_hour).toEqual([]);
+
+    invokeMock.mockResolvedValueOnce({ ...empty, model: "other-model" });
+    await expect(
+      getModelStats("claude-sonnet-4", weekWindow),
+    ).rejects.toThrow();
   });
   it("asks Core for a privacy summary in the usage window's buckets", async () => {
     const window = resolveUsageWindow("7d", new Date(2026, 8, 19, 12));
@@ -1596,6 +1652,44 @@ describe("desktop bridge contract", () => {
     await expect(clearServiceRisk(service.id)).rejects.toThrow(
       /Invalid Service IPC response/,
     );
+
+    const pooledService = {
+      id: "service_openai_pool",
+      name: "OpenAI Pool",
+      kind: "openai",
+      enabled: true,
+      models: ["gpt-4o"],
+      capabilities: [
+        { protocol: "openai.chat", mode: "native", streaming: true },
+      ],
+      http: {
+        base_url: "https://api.example.com",
+        auth: { scheme: "bearer" },
+        key_strategy: "round_robin",
+        keys: [
+          {
+            id: "key_01",
+            label: "Primary",
+            enabled: true,
+            credential_ref: "local://service/service_openai_pool/key/key_01",
+            credential_hint: "…1a2b",
+          },
+        ],
+      },
+      created_at: "2026-07-28T08:00:00Z",
+      updated_at: "2026-07-28T08:05:00Z",
+    };
+    invokeMock.mockResolvedValueOnce({ service: pooledService, etag });
+    await expect(
+      clearServiceKeyRisk(pooledService.id, "key_01"),
+    ).resolves.toEqual({
+      service: pooledService,
+      etag,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("clear_service_key_risk", {
+      serviceId: pooledService.id,
+      keyId: "key_01",
+    });
 
     const event = {
       id: 3,

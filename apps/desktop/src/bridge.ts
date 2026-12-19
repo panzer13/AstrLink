@@ -1,5 +1,18 @@
 import { isWebEdition } from "./edition";
-import { ConsoleError, webInvoke, RAW_CHANGED } from "./web-transport";
+import type {
+  RelayAction,
+  RelayEditorChange,
+  RelayEditorID,
+  RelayEditorStatus,
+  RelayLauncher,
+  RelayStatus,
+} from "./acp-relay-model";
+import {
+  consoleRequest,
+  ConsoleError,
+  webInvoke,
+  RAW_CHANGED,
+} from "./web-transport";
 import {
   parseServiceTestResult,
   type ServiceTestInput,
@@ -38,6 +51,7 @@ import {
   type LocalImportOpened,
   type LocalImportRead,
 } from "./local-import-model";
+import { parseModelStats, type ModelStats } from "./model-stats-model";
 import { parseUsageSummary } from "./usage-summary-model";
 import { parseDisplayCurrency, type DisplayCurrency } from "./currency-display";
 import {
@@ -321,7 +335,7 @@ const pendingHistoryReads = new Map<string, Promise<unknown>>();
 // Several panels can ask for the same history snapshot at once. Share only
 // in-flight reads; settled results and failures must never delay a refresh.
 function invokeHistoryRead(
-  command: "get_usage_summary" | "get_request_session",
+  command: "get_usage_summary" | "get_model_stats" | "get_request_session",
   args: Record<string, unknown>,
 ): Promise<unknown> {
   const key = JSON.stringify([command, args]);
@@ -732,6 +746,8 @@ export interface CustomModelListInput {
     base_url: string;
     auth: import("./service-model").ServiceAuth;
     credential?: { secret: string };
+    key_strategy?: import("./service-model").KeyRotationStrategy;
+    keys?: import("./service-model").ServiceKeyInput[];
     model_list_path: string;
   };
 }
@@ -846,6 +862,20 @@ export async function clearServiceRisk(
   requireNativeBridge();
   return parseServiceRecord(
     await invoke<unknown>("clear_service_risk", { serviceId }),
+  );
+}
+
+/**
+ * Clears persisted suspension risk and live cooldown for one key slot in a
+ * multi-key HTTP provider pool.
+ */
+export async function clearServiceKeyRisk(
+  serviceId: string,
+  keyId: string,
+): Promise<ServiceRecord> {
+  requireNativeBridge();
+  return parseServiceRecord(
+    await invoke<unknown>("clear_service_key_risk", { serviceId, keyId }),
   );
 }
 
@@ -1234,6 +1264,25 @@ export async function getUsageSummary(
       bucket: hourlyUsageWindow(window) ? "hour" : "day",
     }),
     window,
+  );
+}
+
+/** Deep usage and performance statistics for one served model over the window. */
+export async function getModelStats(
+  model: string,
+  window: UsageWindow,
+): Promise<ModelStats> {
+  requireNativeBridge();
+  return parseModelStats(
+    await invokeHistoryRead("get_model_stats", {
+      model,
+      from: window.from,
+      to: window.to,
+      timeZone: window.time_zone || "UTC",
+      bucket: hourlyUsageWindow(window) ? "hour" : "day",
+    }),
+    window,
+    model,
   );
 }
 
@@ -1744,6 +1793,61 @@ export async function deletePrivacyModelInstallation(
   installationId: string,
 ): Promise<void> {
   await removePrivacyModelInstallation(installationId);
+}
+
+export async function pickRelayExecutable(): Promise<string | null> {
+  requireNativeBridge();
+  return invoke<string | null>("pick_relay_executable");
+}
+
+export async function getWebPendingCount(): Promise<number> {
+  return (await consoleRequest("/console/v1/acp?view=pending")).value.pending;
+}
+
+export async function getRelayStatus(): Promise<RelayStatus> {
+  if (isWebEdition) return (await consoleRequest("/console/v1/acp")).value;
+  requireNativeBridge();
+  return invoke<RelayStatus>("acp_relay_status");
+}
+
+export async function changeRelay(action: RelayAction): Promise<RelayStatus> {
+  if (isWebEdition)
+    return (await consoleRequest("/console/v1/acp", "POST", action)).value;
+  requireNativeBridge();
+  return invoke<RelayStatus>("acp_relay_action", { action });
+}
+
+export async function getRelayEditors(): Promise<RelayEditorStatus[]> {
+  requireNativeBridge();
+  return invoke<RelayEditorStatus[]>("acp_relay_editors");
+}
+
+/** Previews, or with write applies, the routes editor starts. */
+export async function applyRelayEditor(
+  editor: RelayEditorID,
+  routes: string[],
+  write: boolean,
+): Promise<RelayEditorChange> {
+  requireNativeBridge();
+  return invoke<RelayEditorChange>("apply_acp_relay_editor", {
+    editor,
+    routes,
+    write,
+  });
+}
+
+/** Installs the stdio launcher other ACP clients start. */
+export async function getRelayLauncher(): Promise<RelayLauncher> {
+  requireNativeBridge();
+  return invoke<RelayLauncher>("acp_relay_launcher");
+}
+
+/** How many permission requests wait in ACP Link, as the host counts them. */
+export async function listenACPPermissions(
+  onCount: (count: number) => void,
+): Promise<() => void> {
+  if (!hasNativeBridge()) return () => {};
+  return listen<number>("acp-permissions", ({ payload }) => onCount(payload));
 }
 
 export async function getAgentDebugStatus(): Promise<AgentInstallStatus> {
