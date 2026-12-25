@@ -3,17 +3,20 @@ module github.com/QuantumNous/astrlink/core
 go 1.26.12
 
 require (
-	github.com/MoeForge/moego v0.1.0-alpha.5
+	github.com/MoeForge/moego v0.1.0-alpha.6
 	github.com/MoeForge/moejs v0.1.0
 	github.com/QuantumNous/astrlink/convo v0.0.0
 	github.com/QuantumNous/new-api/pluginkit v0.1.0
 	github.com/QuantumNous/new-api/relaykit v0.3.9
 	github.com/andybalholm/brotli v1.2.8
 	github.com/deepteams/webp v1.2.8
+	github.com/ebitengine/purego v0.11.1
 	github.com/evanw/esbuild v0.28.2
 	github.com/expr-lang/expr v1.17.8
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/klauspost/compress v1.20.3
+	github.com/pelletier/go-toml/v2 v2.4.3
+	github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f
 	github.com/tidwall/gjson v1.19.0
 	github.com/zalando/go-keyring v0.2.6
 	go.yaml.in/yaml/v3 v3.0.5

@@ -76,6 +76,97 @@ func remoteJobs(t *testing.T, f *remoteFixture, name string, review bool) taskCL
 	return taskCLI{t: t, relay: f.hub.relay, profile: name, path: path, args: []string{"build/codex", "--project", "project"}}
 }
 
+func TestDesktopActivityAcrossRestart(t *testing.T) {
+	cli := localJobs(t)
+	first := cli.start(true)
+	review := cli.must("wait", first)
+	cli.must("approve", first, review.RequestID)
+	if v := cli.must("wait", first); v.Status != "completed" {
+		t.Fatalf("first task: %+v", v)
+	}
+	r := cli.relay
+	previous := r.Snapshot().Turns[0]
+	r.Close()
+
+	records, err := r.cipher.ListACPCalls(t.Context(), r.instance, "", false, 1)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("read stored activity: %v, %v records", err, len(records))
+	}
+	plain := records[0].Summary
+	for _, private := range []string{first, review.RequestID, "session-A", "allow-1", "fixture.txt"} {
+		if bytes.Contains(plain, []byte(private)) {
+			t.Fatal("activity retained a task handle, session, permission or result")
+		}
+	}
+
+	next, err := start(t.Context(), r.instance, r.path, r.settings, r.cipher, r.locate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.Close)
+	cli.relay = next
+	second := cli.start(true)
+	if v := cli.must("wait", second); v.Status != "approval_required" {
+		t.Fatalf("second task: %+v", v)
+	}
+	turns := next.Snapshot().Turns
+	if len(turns) != 2 || turns[0].State != "permission" || turns[0].ID == previous.ID || turns[1].ID != previous.ID {
+		t.Fatalf("expected new call followed by the earlier call, got %+v", turns)
+	}
+	if old := turns[1]; old.Task != previous.Task || old.State != "completed" || old.Ended == nil || old.Permission != nil || len(old.Steps) != 1 {
+		t.Fatalf("restored activity: %+v", old)
+	}
+	if _, err := cli.invoke("result", first); err == nil {
+		t.Fatal("restored a private task result")
+	}
+	if err := next.Apply(Action{Action: "cancel", Turn: previous.ID}); err == nil {
+		t.Fatal("restored call is still actionable")
+	}
+}
+
+func TestAsyncActivityBeforePrompt(t *testing.T) {
+	cli := localJobs(t)
+	// The enabled agent disappears before the relay can launch it.
+	cli.relay.locate = func(string) string { return "" }
+	first := cli.start(true)
+	if v := cli.must("wait", first); v.Status != "failed" {
+		t.Fatalf("missing agent: %+v", v)
+	}
+	cli.relay.locate = resolveExecutable
+	second := cli.start(true)
+	if v := cli.must("wait", second); v.Status != "approval_required" {
+		t.Fatalf("second task: %+v", v)
+	}
+	turns := cli.relay.Snapshot().Turns
+	if len(turns) != 2 || turns[0].State != "permission" || turns[1].State != "failed" || turns[1].Ended == nil {
+		t.Fatalf("expected both the retry and the failed attempt, got %+v", turns)
+	}
+	if old := turns[1]; old.ID == first || old.ID == turns[0].ID || old.ClientID != "pi" || old.Task != "check this project" || old.Agent != "oi" {
+		t.Fatalf("wrong activity for failed task: %+v", old)
+	}
+}
+
+func TestAsyncCancelDuringSetup(t *testing.T) {
+	cli := localJobs(t)
+	release := make(chan struct{})
+	defer close(release)
+	cli.relay.locate = func(string) string {
+		<-release
+		return ""
+	}
+	id := cli.start(false)
+	turns := cli.relay.turns()
+	if len(turns) != 1 || turns[0].State != "running" || turns[0].ID == id {
+		t.Fatalf("expected activity as soon as the task is accepted: %+v", turns)
+	}
+	if err := cli.relay.Apply(Action{Action: "cancel", Turn: turns[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if v := cli.must("status", id); v.Status != "cancelled" || cli.relay.turns()[0].State != "cancelled" {
+		t.Fatal("cancellation during setup not reflected in the task and activity")
+	}
+}
+
 func TestAsyncRoundTrip(t *testing.T) {
 	for _, backend := range []string{"local", "remote"} {
 		t.Run(backend, func(t *testing.T) {
@@ -94,7 +185,11 @@ func TestAsyncRoundTrip(t *testing.T) {
 			if first.RequestID == second.RequestID || second.ID != b {
 				t.Fatal("two jobs shared a request")
 			}
-			raw, _ := json.Marshal(cli.relay.turns())
+			turns := cli.relay.turns()
+			if len(turns) != 2 || turns[0].ID == turns[1].ID {
+				t.Fatalf("expected two distinct calls, got %+v", turns)
+			}
+			raw, _ := json.Marshal(turns)
 			if bytes.Contains(raw, []byte(a)) || bytes.Contains(raw, []byte("fixture.txt")) {
 				t.Fatal("private task data leaked")
 			}
@@ -187,7 +282,17 @@ func TestAsyncNotificationClients(t *testing.T) {
 func TestWatchSuppressesTimeoutsAndDuplicateNotifications(t *testing.T) {
 	id := newID()
 	cursor := "approval_required-" + newID()
-	events := []taskView{{ID: id, Status: "running", Timeout: true}, {ID: id, Status: "approval_required", Cursor: cursor, Tool: &reviewTool{Title: "untrusted"}}, {ID: id, Status: "approval_required", Cursor: cursor, Timeout: true}, {ID: id, Status: "awaiting_user", Reviewer: "web", Cursor: "awaiting_user-" + newID()}, {ID: id, Status: "completed"}}
+	other := "approval_required-" + newID()
+	events := []taskView{
+		{ID: id, Status: "running", Timeout: true},
+		{ID: id, Status: "approval_required", Cursor: cursor, Tool: &reviewTool{Title: "untrusted"}},
+		{ID: id, Status: "approval_required", Cursor: cursor, Timeout: true},
+		{ID: id, Status: "approval_required", Cursor: other},
+		{ID: id, Status: "approval_required", Cursor: cursor},
+		{ID: id, Status: "approval_required", Cursor: other, Timeout: true},
+		{ID: id, Status: "awaiting_user", Reviewer: "web", Cursor: "awaiting_user-" + newID()},
+		{ID: id, Status: "completed"},
+	}
 	var output bytes.Buffer
 	err := watchTask(t.Context(), []string{"watch", id}, &output, io.Discard, func(q hello) (*taskView, error) {
 		if len(events) == 0 {
@@ -197,7 +302,7 @@ func TestWatchSuppressesTimeoutsAndDuplicateNotifications(t *testing.T) {
 		events = events[1:]
 		return &v, nil
 	})
-	if err != nil || strings.Count(output.String(), "\n") != 3 || strings.Contains(output.String(), "untrusted") || strings.Contains(output.String(), id) {
+	if err != nil || strings.Count(output.String(), "\n") != 4 || strings.Count(output.String(), cursor) != 1 || strings.Count(output.String(), other) != 1 || strings.Contains(output.String(), "untrusted") || strings.Contains(output.String(), id) {
 		t.Fatal("incorrect event stream")
 	}
 }
@@ -303,6 +408,23 @@ func TestAsyncRetention(t *testing.T) {
 	}
 }
 
+func TestAsyncFullAnswerBeyondCLIResultLimit(t *testing.T) {
+	t.Setenv("ACP_RELAY_LONG_ANSWER", "1")
+	cli := localJobs(t)
+	id := cli.start(false)
+	if v := cli.must("wait", id); v.Status != "completed" {
+		t.Fatalf("unexpected status: %s", v.Status)
+	}
+	if _, err := cli.invoke("result", id); err == nil || !strings.Contains(err.Error(), "1 MiB") {
+		t.Fatalf("expected CLI output limit, got %v", err)
+	}
+	call := cli.relay.Snapshot().Turns[0]
+	detail, err := cli.relay.detail(t.Context(), call.ID)
+	if err != nil || detail.State != "completed" || detail.Reply != strings.Repeat("x", 1<<20+1)+"final chunk" {
+		t.Fatalf("incomplete transcript: %d bytes, %s, %v", len(detail.Reply), detail.State, err)
+	}
+}
+
 func TestAsyncValidationAndFailure(t *testing.T) {
 	c := localJobs(t)
 	for _, args := range [][]string{{"run", "oi", "--async"}, {"wait", newID(), "--timeout", "0"}, {"wait", newID(), "--timeout", "31"}, {"status", "not-an-id"}, {"approve", newID()}, {"run", "disabled", "--async", "--", "task"}} {
@@ -317,8 +439,54 @@ func TestAsyncValidationAndFailure(t *testing.T) {
 	if _, err := c.invoke("run", "oi", "--async", "--cwd", dir, "--", "task"); err == nil {
 		t.Fatal("missing directory")
 	}
+	if len(c.relay.turns()) != 0 {
+		t.Fatal("rejected requests created activity")
+	}
 	var out taskOutput
-	if _, err := io.WriteString(&out, strings.Repeat("a", 1<<20+1)); err == nil {
-		t.Fatal("unbounded output")
+	if _, err := io.WriteString(&out, strings.Repeat("a", 1<<20+1)); err != nil || !out.overflow || out.Len() > 1<<20 {
+		t.Fatal("oversize CLI results must remain bounded without interrupting the stream")
+	}
+}
+
+func TestWatchCursorHistoryBounded(t *testing.T) {
+	id := newID()
+	first := "approval_required-" + newID()
+	var output bytes.Buffer
+	n := 0
+	err := watchTask(t.Context(), []string{"watch", id}, &output, io.Discard, func(q hello) (*taskView, error) {
+		n++
+		switch n {
+		case 1, 258:
+			return &taskView{ID: id, Status: "approval_required", Cursor: first}, nil
+		case 259:
+			return &taskView{ID: id, Status: "completed"}, nil
+		default:
+			return &taskView{ID: id, Status: "approval_required", Cursor: "approval_required-" + newID()}, nil
+		}
+	})
+	if err != nil || strings.Count(output.String(), first) != 2 {
+		t.Fatal("old cursor was not evicted", err)
+	}
+}
+
+func TestActivityPromptStopReasons(t *testing.T) {
+	for _, mode := range []string{"run", "stdio"} {
+		for reason, want := range map[string]string{"end_turn": "completed", "cancelled": "cancelled", "max_tokens": "failed", "refusal": "failed", "": "completed"} {
+			if reason == "" && mode == "run" {
+				want = "failed"
+			}
+			r := &Relay{ctx: t.Context()}
+			c := &connection{hello: hello{Mode: mode}, relay: r, prompts: map[string]*turn{}}
+			tr := r.addTurn(c, "1", "s", "/work", "inspect")
+			c.prompts["1"] = tr
+			res := map[string]string{}
+			if reason != "" {
+				res["stopReason"] = reason
+			}
+			c.fromAgent(rpcResult(json.RawMessage("1"), res))
+			if got := r.turns()[0].State; got != want {
+				t.Fatalf("%s stopReason %q: got %s, want %s", mode, reason, got, want)
+			}
+		}
 	}
 }

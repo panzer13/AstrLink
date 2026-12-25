@@ -11,14 +11,20 @@
 
 # Go
 core/bin/
+/core/astrlink-core
+/core/astrlink-core.exe
+/core/astrlink-cli
+/core/astrlink-cli.exe
+/core/astrlink-acp
+/core/astrlink-acp.exe
 core/coverage.out
 
 # Desktop frontend
 apps/desktop/node_modules/
 apps/desktop/dist/
 
-# MyGo desktop: development builds, release builds and the staged sidecars
-apps/desktop/.mygo/
+# NSGo desktop: development builds, release builds and the staged sidecars
+apps/desktop/.nsgo/
 apps/desktop/build/
 apps/desktop/resources/*-*/
 apps/desktop/icons/.branding-hash

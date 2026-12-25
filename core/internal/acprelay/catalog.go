@@ -20,6 +20,7 @@ import (
 // A route has a stable client-facing ID independent of its executable.
 // Only an authenticated desktop operator can change a launch definition.
 type Route struct {
+	Projects []string          `json:"projects,omitempty"`
 	Managed  bool              `json:"managed,omitempty"`
 	ClientID string            `json:"clientId,omitempty"`
 	ID       string            `json:"id"`
@@ -32,6 +33,7 @@ type Route struct {
 }
 
 type RouteDraft struct {
+	Projects []string `json:"projects,omitempty"`
 	ClientID string   `json:"clientId,omitempty"`
 	ID       string   `json:"id"`
 	Name     string   `json:"name"`
@@ -43,18 +45,20 @@ type RouteDraft struct {
 
 // Agent is the desktop view. Environment values stay in Core.
 type Agent struct {
-	Managed   bool     `json:"managed,omitempty"`
-	ClientID  string   `json:"clientId,omitempty"`
-	Probe     *Probe   `json:"probe,omitempty"`
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Command   string   `json:"command"`
-	Args      []string `json:"args"`
-	EnvKeys   []string `json:"envKeys"`
-	Path      string   `json:"path"`
-	Available bool     `json:"available"`
-	Enabled   bool     `json:"enabled"`
-	Revision  string   `json:"revision"`
+	Projects    []string `json:"projects,omitempty"`
+	Managed     bool     `json:"managed,omitempty"`
+	ClientID    string   `json:"clientId,omitempty"`
+	Probe       *Probe   `json:"probe,omitempty"`
+	OptionProbe *Probe   `json:"optionProbe,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Command     string   `json:"command"`
+	Args        []string `json:"args"`
+	EnvKeys     []string `json:"envKeys"`
+	Path        string   `json:"path"`
+	Available   bool     `json:"available"`
+	Enabled     bool     `json:"enabled"`
+	Revision    string   `json:"revision"`
 }
 
 type Destination struct {
@@ -90,6 +94,14 @@ func (route Route) validate() error {
 	if strings.ContainsAny(route.Command, `/\`) && !filepath.IsAbs(route.Command) && !strings.HasPrefix(route.Command, "~/") && !strings.HasPrefix(route.Command, `~\`) {
 		return errors.New("use a program on PATH or an absolute executable path")
 	}
+	if len(route.Projects) > 64 {
+		return errors.New("too many project roots")
+	}
+	for _, root := range route.Projects {
+		if !filepath.IsAbs(root) || len(root) > 4096 || strings.IndexFunc(root, unicode.IsControl) >= 0 {
+			return errors.New("use absolute project roots")
+		}
+	}
 	if len(route.Args) > 128 || len(route.Env) > 128 {
 		return errors.New("too many arguments or environment entries")
 	}
@@ -115,7 +127,7 @@ func (route Route) validate() error {
 func (route Route) view(locate func(string) string, adapters *adapterStore) Agent {
 	launch, available := route.resolve(locate, adapters)
 	keys := slices.Sorted(maps.Keys(route.Env))
-	return Agent{Managed: route.Managed, ClientID: route.ClientID, ID: route.ID, Name: route.Name, Command: route.Command, Args: append([]string{}, route.Args...), EnvKeys: append([]string{}, keys...), Path: launch.Command, Available: available, Enabled: route.Enabled, Revision: route.Revision}
+	return Agent{Projects: route.Projects, Managed: route.Managed, ClientID: route.ClientID, ID: route.ID, Name: route.Name, Command: route.Command, Args: append([]string{}, route.Args...), EnvKeys: append([]string{}, keys...), Path: launch.Command, Available: available, Enabled: route.Enabled, Revision: route.Revision}
 }
 
 // CatalogCipher binds the configuration to this device's encrypted store.
@@ -229,6 +241,12 @@ func (r *Relay) addLocal(id string) error {
 }
 
 func (r *Relay) changeRoute(a Action) error {
+	return r.updateRoute(a, false)
+}
+
+// Pausing delegation from a CLI plan allows existing tasks to finish. Close
+// native stdio sessions so they cannot open new turns on a paused executor.
+func (r *Relay) updateRoute(a Action, drain bool) error {
 	existing, exists := r.routes[a.Agent]
 	next := maps.Clone(r.routes)
 	if a.Action != "add" && !exists {
@@ -266,7 +284,11 @@ func (r *Relay) changeRoute(a Action) error {
 				env[key] = *value
 			}
 		}
-		route := Route{Managed: existing.Managed, ClientID: d.ClientID, ID: d.ID, Name: strings.TrimSpace(d.Name), Command: strings.TrimSpace(d.Command), Args: slices.Clone(d.Args), Env: env, Enabled: existing.Enabled, Revision: newID()}
+		projects := d.Projects
+		if projects == nil {
+			projects = existing.Projects
+		}
+		route := Route{Projects: slices.Clone(projects), Managed: existing.Managed, ClientID: d.ClientID, ID: d.ID, Name: strings.TrimSpace(d.Name), Command: strings.TrimSpace(d.Command), Args: slices.Clone(d.Args), Env: env, Enabled: existing.Enabled, Revision: newID()}
 		if err := route.validate(); err != nil {
 			return err
 		}
@@ -288,12 +310,24 @@ func (r *Relay) changeRoute(a Action) error {
 		existing.Revision = newID()
 		next[a.Agent] = existing
 	case "remove":
+		for _, role := range r.roles {
+			if role.Executor == a.Agent {
+				return errors.New("move or delete linked roles before removing this executor")
+			}
+		}
 		delete(next, a.Agent)
 	default:
 		return errors.New("unknown route action")
 	}
 	if err := r.saveRoutes(next); err != nil {
 		return err
+	}
+	delete(r.options, a.Agent)
+	delete(r.optionCache, a.Agent)
+	delete(r.optionProbes, a.Agent)
+	if active := r.probing[a.Agent]; active != nil {
+		active.cancel()
+		delete(r.probing, a.Agent)
 	}
 	if !next[a.Agent].Enabled || (a.Action == "update" && !existing.Managed) {
 		if probe := r.probes[a.Agent]; probe != nil && probe.cancel != nil {
@@ -303,7 +337,7 @@ func (r *Relay) changeRoute(a Action) error {
 	}
 	if !next[a.Agent].Enabled {
 		for c := range r.live {
-			if c.hello.Agent == a.Agent {
+			if c.hello.Agent == a.Agent && (!drain || c.hello.Mode == "stdio") {
 				c.cancel()
 			}
 		}
@@ -316,6 +350,7 @@ func (r *Relay) catalog() []Agent {
 	for _, id := range slices.Sorted(maps.Keys(r.routes)) {
 		a := r.routes[id].view(r.locate, r.adapters)
 		a.Probe = r.probes[id]
+		a.OptionProbe = r.optionProbes[id]
 		agents = append(agents, a)
 	}
 	return agents

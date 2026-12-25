@@ -1,6 +1,8 @@
 package clients
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +13,7 @@ import (
 
 	cc "github.com/QuantumNous/astrlink/desktop/internal/clientconfig"
 	"github.com/QuantumNous/astrlink/desktop/internal/clientconfig/format"
+	"github.com/QuantumNous/astrlink/desktop/internal/control"
 )
 
 // route is details for Pi's `pi-route` entry.
@@ -217,6 +220,66 @@ func TestPiModelChoicesAndEditedModelListsBelongToTheUser(t *testing.T) {
 	}
 	sameJSON(t, removals[0].Contents, `{"providers": {"astrlink": {"models": [{"id": "pi-route", "reasoning": true}]}}}`)
 	sameJSON(t, removals[1].Contents, `{"defaultProvider": "anthropic"}`)
+}
+
+func TestPiConfirmationDescribesModelChangesWithoutExposingEntries(t *testing.T) {
+	home := scratchHome(t)
+	dir := mkdir(t, home.Dir(), ".pi", "agent")
+	conn := listed(piRoute(), "pi-route", "new", "unchanged")
+	if asked := writeAt(t, home, Pi, conn, false); asked != nil {
+		t.Fatal("unexpected confirmation on first write")
+	}
+	path := filepath.Join(dir, "models.json")
+	original, _ := readFile(t, path)
+	edited := strings.NewReplacer(
+		`"id": "new"`, `"id": "old"`,
+		`"id": "pi-route"`, `"id": "pi-route", "maxTokens": 123, "headers": {"Authorization": "private-value"}`,
+	).Replace(original)
+	writeFile(t, path, edited)
+	asked := writeAt(t, home, Pi, conn, false)
+	if asked == nil {
+		t.Fatal("expected a confirmation for the edited list")
+	}
+	sameStrings(t, askedKeys(asked), piModelsKey)
+	raw, err := json.Marshal(asked.Keys[0])
+	if err != nil || strings.Contains(string(raw), "private-value") || strings.Contains(string(raw), token) {
+		t.Fatalf("unsafe confirmation or encoding error: %v", err)
+	}
+	sameJSON(t, string(raw), `{"key":"providers.astrlink.models","path":`+format.Encode(path)+`,
+		"current":null,"next":null,"removed":false,
+		"models":{"current":3,"next":3,"added":["new"],"removed":["old"],"updated":["pi-route"]}}`)
+	if text, _ := readFile(t, path); text != edited {
+		t.Fatal("confirmation changed the config")
+	}
+	writeAt(t, home, Pi, conn, true)
+	if asked := writeAt(t, home, Pi, conn, false); asked != nil {
+		t.Fatal("unchanged config requested another confirmation")
+	}
+	removeAt(t, home, Pi)
+	restored, _ := readFile(t, path)
+	if !reflect.DeepEqual(piList(t, restored), piList(t, edited)) {
+		t.Fatal("removal did not restore the original entries")
+	}
+}
+
+func TestPiModelChangesDescribeSingleEntriesAndReordering(t *testing.T) {
+	updated := piModelChanges(`{"id":"main","input":["text","image"]}`, "main")
+	if updated == nil || updated.Current != 1 || updated.Next != 1 {
+		t.Fatalf("single model: %+v", updated)
+	}
+	sameStrings(t, updated.Updated, "main")
+	reordered := piModelChanges(`[{"id":"a"},{"id":"b"}]`, `[{"id":"b"},{"id":"a"}]`)
+	if reordered == nil || len(reordered.Added)+len(reordered.Removed)+len(reordered.Updated) != 0 {
+		t.Fatalf("order alone: %+v", reordered)
+	}
+	for _, current := range []string{
+		`[{"id":"a"},{"id":"a"}]`, `[{"name":"a"}]`,
+		`{"id":"https://me:secret@example.org/"}`, `{"id":"` + token + `"}`,
+	} {
+		if piModelChanges(current, "main") != nil {
+			t.Fatal("ambiguous or private list should use the generic confirmation")
+		}
+	}
 }
 
 func TestPiSyncChangesOnlyManagedModelURLsInAnEditedList(t *testing.T) {
@@ -482,5 +545,134 @@ func TestAFailedPiWritePutsBackTheFilesAlreadyWritten(t *testing.T) {
 		if _, exists := readFile(t, path); exists {
 			t.Fatal(path)
 		}
+	}
+}
+
+func TestPiEntriesWriteImageInputFromModelMetadata(t *testing.T) {
+	conn := listed(models("model", "gemini-4-neon"), "gemini-4-neon", "image-only", "audio-only", "text-only", "unknown")
+	conn.DefaultProtocol = "google.generate_content"
+	details := cc.Catalog{
+		"gemini-4-neon": {
+			HasReasoning:  true,
+			Reasoning:     []string{"low", "medium", "high", "xhigh"},
+			Input:         []string{"text", "image", "video", "audio", "pdf"},
+			ContextWindow: cc.Some(uint64(1_048_576)),
+			MaxTokens:     cc.Some(uint64(65_536)),
+		},
+		"image-only": {Input: []string{"image"}},
+		"audio-only": {Input: []string{"audio"}},
+		"text-only":  {Input: []string{"text"}},
+	}
+	plan := planWriteWith(t, Pi, texts(missing, missing), conn, details, nil)
+	sameStrings(t, plan.Conflicts)
+	want := decode(t, `[
+		{
+			"id": "gemini-4-neon",
+			"reasoning": true,
+			"thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": null},
+			"input": ["text", "image"],
+			"contextWindow": 1048576,
+			"maxTokens": 65536
+		},
+		{"id": "image-only", "input": ["text", "image"]},
+		{"id": "audio-only"},
+		{"id": "text-only"},
+		{"id": "unknown"}
+	]`)
+	if got := piList(t, plan.Contents[0]); !reflect.DeepEqual(got, want) {
+		t.Fatalf("models = %v, want %v", got, want)
+	}
+	text := plan.Contents[0]
+	if !(strings.Index(text, `"thinkingLevelMap"`) < strings.Index(text, `"input"`) &&
+		strings.Index(text, `"input"`) < strings.Index(text, `"contextWindow"`)) {
+		t.Fatalf("wrong property order: %s", text)
+	}
+	// Rewriting an earlier config that lacked `input` upgrades cleanly without conflicts.
+	legacy := planWriteWith(t, Pi, texts(missing, missing), connection(piRoute()), route(reasoning("low", "high")), nil)
+	withImage := reasoning("low", "high")
+	withImage.Input = []string{"text", "image", "pdf"}
+	upgraded := planWriteWith(t, Pi, texts(legacy.Contents...), connection(piRoute()), route(withImage), legacy.Record)
+	sameStrings(t, upgraded.Conflicts)
+	entry := piList(t, upgraded.Contents[0]).([]any)[0].(map[string]any)
+	if !reflect.DeepEqual(entry["input"], []any{"text", "image"}) {
+		t.Fatalf("upgraded input = %v, want [text image]", entry["input"])
+	}
+	// Rewriting back to text-only drops `input` cleanly.
+	downgraded := planWriteWith(t, Pi, texts(upgraded.Contents...), connection(piRoute()), route(cc.ModelDetails{Input: []string{"text"}}), upgraded.Record)
+	sameStrings(t, downgraded.Conflicts)
+	if got := piList(t, downgraded.Contents[0]); !reflect.DeepEqual(got, decode(t, `[{"id": "pi-route"}]`)) {
+		t.Fatalf("downgraded models = %v", got)
+	}
+	// User edits to `input` count as conflicts and survive removal.
+	edited := strings.Replace(upgraded.Contents[0], `"image"`, `"text"`, 1)
+	if edited == upgraded.Contents[0] {
+		t.Fatal(upgraded.Contents[0])
+	}
+	existing := texts(edited, upgraded.Contents[1])
+	rewrite := planWriteWith(t, Pi, existing, connection(piRoute()), route(withImage), upgraded.Record)
+	sameStrings(t, rewrite.Conflicts, piModelsKey)
+	if removal := planRemove(t, Pi, existing, upgraded.Record)[0]; removal.Kind != cc.RemovalWrite {
+		t.Fatalf("expected user-edited list to stay: %+v", removal)
+	}
+}
+
+func TestPiResolvesGeminiMetadataIntoImageInput(t *testing.T) {
+	caller := &metadataControlCaller{
+		t: t,
+		responses: map[string]control.Response{
+			"/control/v1/model-metadata?model=gemini-4-neon": {
+				Status: http.StatusOK,
+				Body: json.RawMessage(`{
+					"provider":"google",
+					"model":"gemini-4-neon",
+					"reasoning":true,
+					"reasoning_levels":["low","medium","high","xhigh"],
+					"context_tokens":1048576,
+					"output_tokens":65536,
+					"input":["text","image","video","audio","pdf"]
+				}`),
+			},
+			"/control/v1/model-metadata?model=deepseek-chat": {
+				Status: http.StatusOK,
+				Body: json.RawMessage(`{
+					"provider":"deepseek",
+					"model":"deepseek-chat",
+					"reasoning":false,
+					"reasoning_levels":[],
+					"context_tokens":128000,
+					"output_tokens":8192,
+					"input":["text"]
+				}`),
+			},
+		},
+	}
+	gateway := metadataSnippetGateway{
+		inferenceURL: origin,
+		pricing:      control.Pricing{API: &control.API{Caller: caller}},
+	}
+	selection := &cc.Models{
+		Model:           cc.Some("gemini-4-neon"),
+		Models:          []string{"gemini-4-neon", "deepseek-chat"},
+		DefaultProtocol: "google.generate_content",
+		ModelProtocols:  map[string]string{"deepseek-chat": "openai.chat"},
+	}
+	files, err := cc.SnippetFiles(t.Context(), gateway, t.TempDir(), "token_01", Pi, selection, origin, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("got %d snippet files, want 2", len(files))
+	}
+	entries := piList(t, files[0].Contents).([]any)
+	byID := map[string]map[string]any{}
+	for _, item := range entries {
+		entry := item.(map[string]any)
+		byID[entry["id"].(string)] = entry
+	}
+	if got := byID["gemini-4-neon"]["input"]; !reflect.DeepEqual(got, []any{"text", "image"}) {
+		t.Fatalf("gemini-4-neon input = %v, want [text image]", got)
+	}
+	if _, hasInput := byID["deepseek-chat"]["input"]; hasInput {
+		t.Fatalf("deepseek-chat unexpectedly set input: %v", byID["deepseek-chat"]["input"])
 	}
 }

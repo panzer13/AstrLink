@@ -79,6 +79,7 @@
   {
     "id": "gemini",
     "name": "Gemini CLI",
+    "skill": { "id": "gemini", "order": 9 },
     "command": "gemini",
     "npm": "@google/gemini-cli",
     "request": {
@@ -175,6 +176,12 @@
   {
     "id": "deepseek_harness",
     "name": "DeepSeek Harness",
+    "command": "dsh",
+    "npm": "@deepseek-ai/dsh",
+    "acp": {
+      "args": ["--profile", "acp"]
+    },
+    "editorAliases": ["dsh", "deepseek-harness", "deepseek-harness-acp"],
     "request": {
       "type": "deepseek_harness",
       "products": ["deepseek-harness"]
@@ -361,6 +368,12 @@
   {
     "id": "dimagent",
     "name": "DimAgent",
+    "command": "dim",
+    "npm": "dimcode",
+    "acp": {
+      "args": ["acp"]
+    },
+    "editorAliases": ["dim", "dimcode", "dimagent"],
     "request": {
       "type": "dimagent",
       "products": ["dimagent", "dimcode", "dim"]

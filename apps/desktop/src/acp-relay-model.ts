@@ -1,7 +1,89 @@
 import type { RemoteGrant, RemoteWorker } from "./remote-acp-model";
 import { catalogClientIdByName, catalogClientName } from "./client-catalog";
 
+export interface RoleSettings {
+  model: string;
+  effort: string;
+  mode: string;
+}
+export interface RelayRole extends RoleSettings {
+  members?: string[];
+  id: string;
+  name: string;
+  executor: string;
+  whenToUse: string;
+  instructions: string;
+  enabled: boolean;
+  approval: "manual" | "caller" | "auto";
+  allowTuning: boolean;
+  revision: string;
+  available?: boolean;
+}
+export interface RelaySelectOption {
+  value: string;
+  name?: string;
+  description?: string;
+}
+export interface RelayOptions {
+  requestedModel?: string;
+  current: RoleSettings;
+  models: string[];
+  efforts: string[];
+  modes: string[];
+  modelOptions?: RelaySelectOption[];
+  effortOptions?: RelaySelectOption[];
+  modeOptions?: RelaySelectOption[];
+}
+export interface RoleRun {
+  groupId?: string;
+  groupName?: string;
+  groupRunId?: string;
+  members?: Pick<RelayRole, "id" | "name" | "revision">[];
+  candidates?: Pick<RelayRole, "id" | "name" | "revision">[];
+  approval?: "manual" | "caller" | "auto";
+  id: string;
+  name: string;
+  revision: string;
+  executor: string;
+  selection: "named" | "auto";
+  reason?: string;
+  configured: RoleSettings;
+  requested: RoleSettings;
+  reported: RoleSettings;
+  state: "starting" | "verified" | "blocked";
+  error?: string;
+}
+export interface ConfigChange {
+  changeId: string;
+  resource: "role" | "access";
+  operation: string;
+  target: string;
+  client: string;
+  status:
+    | "pending_approval"
+    | "applying"
+    | "applied"
+    | "rejected"
+    | "failed"
+    | "conflict";
+  created: string;
+  revision?: string;
+  needsApproval: boolean;
+  autoApproval?: boolean;
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+  affected?: string[];
+  activeTasks?: number;
+  error?: string;
+}
+interface RelayProbe {
+  state: "preparing" | "checking" | "ok" | "failed" | "prepareFailed";
+  detail?: string;
+  model?: string;
+}
+
 export interface RelayRoute {
+  projects?: string[];
   managed?: boolean;
   clientId?: string;
   id: string;
@@ -13,10 +95,8 @@ export interface RelayRoute {
   enabled: boolean;
   available: boolean;
   revision: string;
-  probe?: {
-    state: "preparing" | "checking" | "ok" | "failed" | "prepareFailed";
-    detail?: string;
-  };
+  probe?: RelayProbe;
+  optionProbe?: RelayProbe;
 }
 
 export interface RouteDraft {
@@ -45,6 +125,7 @@ export interface RelayStep {
 }
 
 export interface RelayTurn {
+  role?: RoleRun;
   id: string;
   agent: string;
   agentName: string;
@@ -76,15 +157,52 @@ export function candidateStatus(c: RelayCandidate) {
 }
 
 export interface RelayStatus {
+  roles?: RelayRole[];
+  roleEditUnlockedUntil?: string;
+  changes?: ConfigChange[];
+  sessionOptions?: Record<string, RelayOptions>;
   instance: "dev" | "default" | "server";
   workers?: RemoteWorker[];
   grants?: RemoteGrant[];
   agents: RelayRoute[];
   candidates: RelayCandidate[];
+  /** The poll contains recent calls plus every live call, including approvals. */
   turns: RelayTurn[];
+  activity?: { total: number; failed: number; pageSize: number };
 }
 
+export interface RelayCallDetail extends RelayTurn {
+  taskAttachments?: unknown[];
+  replyAttachments?: unknown[];
+  reply: string;
+  updates?: Record<string, unknown[]>;
+}
+
+export interface RelayHistoryPage {
+  turns: RelayTurn[];
+  more: boolean;
+}
+
+export function pendingChanges(status: RelayStatus | null) {
+  return status?.changes?.filter((c) => c.status === "pending_approval") ?? [];
+}
+export function relayPendingCount(status: RelayStatus) {
+  return (
+    pendingPermissions(status.turns).length + pendingChanges(status).length
+  );
+}
 export type RelayAction =
+  | {
+      action: "saveRole" | "deleteRole";
+      role: Omit<RelayRole, "available">;
+      revision: string;
+    }
+  | { action: "probeOptions"; agent: string; model: string; force?: boolean }
+  | { action: "approveChange" | "rejectChange"; changeId: string }
+  | { action: "unlockRoleEdits" }
+  | { action: "lockRoleEdits" }
+  | { action: "approveAllChanges"; changeIds: string[] }
+  | { action: "clearHistory" }
   | { action: "addLocal"; agent: string }
   | { action: "rescan" }
   | {

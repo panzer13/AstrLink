@@ -1,4 +1,6 @@
-import type { ReactNode } from "react";
+import { RoleReceipt } from "./ACPRoles";
+import { useEffect, useState, type ReactNode } from "react";
+import { getRelayHistory, getRelayDetail } from "./bridge";
 import { i18n, useT } from "./i18n";
 import {
   callerId,
@@ -6,16 +8,28 @@ import {
   elapsedSeconds,
   isActive,
   pendingPermissions,
+  type RelayCallDetail,
+  type RelayHistoryPage,
   type RelayAction,
   type RelayPermission,
   type RelayStatus,
   type RelayStep,
   type RelayTurn,
 } from "./acp-relay-model";
+import {
+  Dialog,
+  DialogTrigger,
+  DialogContent,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Trace,
   TraceDescription,
+  TraceCollapsible,
+  TraceCollapsibleTrigger,
+  TraceCollapsibleContent,
   TraceIcon,
   TraceLine,
   TraceTitle,
@@ -25,7 +39,8 @@ import { DataRow } from "@/components/DataRow";
 import { EmptyState } from "@/components/EmptyState";
 import { FormMessage } from "@/components/FormMessage";
 import { LoadingState } from "@/components/LoadingState";
-import { Panel, PanelBody, PanelHeader } from "@/components/Panel";
+import { Panel, PanelBody, PanelFooter, PanelHeader } from "@/components/Panel";
+import { PaginationControls } from "@/components/PaginatedList";
 import { SegmentedControl } from "@/components/SegmentedControl";
 import { SplitWorkspace } from "@/components/SplitWorkspace";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -33,6 +48,7 @@ import { StatusDot } from "@/components/StatusDot";
 import {
   ArrowLeft,
   ArrowRight,
+  Boxes,
   ChevronRight,
   CircleCheck,
   LoaderCircle,
@@ -132,6 +148,7 @@ function dayLabel(time: string, t: Translate, now = new Date()) {
   if (days === 0) return t("acpRelay.activity.today");
   if (days === 1) return t("acpRelay.activity.yesterday");
   return day.toLocaleDateString(i18n.language, {
+    year: day.getFullYear() === now.getFullYear() ? undefined : "numeric",
     month: "short",
     day: "numeric",
   });
@@ -151,11 +168,94 @@ function matches(turn: RelayTurn, filter: ActivityFilter) {
   return filter === "all" || turn.state === filter;
 }
 
+function useActivityPage(
+  status: RelayStatus | null,
+  filter: ActivityFilter,
+  cursors: string[],
+) {
+  const turns = status?.turns ?? [];
+  const stats = status?.activity;
+  const size = Math.max(1, stats?.pageSize ?? turns.length);
+  function count(state: ActivityFilter) {
+    if (stats && state === "all") return stats.total;
+    if (stats && state === "failed") return stats.failed;
+    return turns.filter((turn) => matches(turn, state)).length;
+  }
+  const pages = Math.max(1, Math.ceil(count(filter) / size));
+  const page = Math.min(cursors.length, pages - 1);
+  const before = cursors[page - 1] ?? "";
+  // All live calls arrive with the poll. Fetch only older pages and failures
+  // outside the first page, using the last displayed ID as the exclusive cursor.
+  const remote =
+    (filter === "all" && page > 0) ||
+    (filter === "failed" && !!stats && stats.total > size && stats.failed > 0);
+  const key = filter + "/" + before;
+  const [result, setResult] = useState<{
+    key: string;
+    data?: RelayHistoryPage;
+    error?: string;
+  } | null>(null);
+  const [retry, setRetry] = useState(0);
+  const finished =
+    filter === "failed"
+      ? stats?.failed
+      : (stats?.total ?? 0) - turns.filter((turn) => !turn.ended).length;
+  useEffect(() => {
+    if (!remote || (filter !== "all" && filter !== "failed")) {
+      setResult(null);
+      return;
+    }
+    let active = true;
+    void getRelayHistory(filter, before).then(
+      (data) => {
+        if (active) setResult({ key, data });
+      },
+      (cause) => {
+        if (active) setResult({ key, error: String(cause) });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [remote, filter, before, key, finished, retry]);
+  const current = remote && result?.key === key ? result : null;
+  const local = turns.filter((turn) => matches(turn, filter));
+  if (filter === "permission" && local.length > size) {
+    // Keep actionable requests ahead of reviews handled by the caller or IDE.
+    local.sort(
+      (a, b) =>
+        Number(!!b.permission?.options.length) -
+        Number(!!a.permission?.options.length),
+    );
+  }
+  const shown = remote
+    ? (current?.data?.turns ?? []).map(
+        (row) => turns.find((turn) => turn.id === row.id) ?? row,
+      )
+    : local.slice(page * size, (page + 1) * size);
+  return {
+    shown,
+    count,
+    page,
+    pages: current?.data && !current.data.more ? page + 1 : pages,
+    more: remote ? !!current?.data?.more && shown.length > 0 : page + 1 < pages,
+    loading: remote && !current,
+    error: current?.error,
+    retry: () => {
+      setResult(null);
+      setRetry((n) => n + 1);
+    },
+  };
+}
+
 function callSource(turn: RelayTurn) {
   return turn.device ? turn.client + " · " + turn.device : turn.client;
 }
 function callTarget(turn: RelayTurn) {
-  return turn.worker ? turn.agentName + " @ " + turn.worker : turn.agentName;
+  const name = turn.role
+    ? turn.role.name + " · " + turn.agentName
+    : turn.agentName;
+  return turn.worker ? name + " @ " + turn.worker : name;
 }
 
 function AgentMark({
@@ -211,6 +311,207 @@ const stepLine = {
   completed: undefined,
 } as const;
 
+function useCallDetail(id: string | undefined, ended?: string) {
+  const [data, setData] = useState<RelayCallDetail>();
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (!id) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = async () => {
+      try {
+        const next = await getRelayDetail(id);
+        if (!active) return;
+        setData(next);
+        setError(false);
+        if (next && !next.ended && !ended) timer = setTimeout(load, 2000);
+      } catch {
+        if (active) setError(true);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [id, ended]);
+  return { detail: data?.id === id ? data : undefined, error };
+}
+
+function RawContent({ events }: { events: unknown[] }) {
+  return (
+    <pre className="max-h-80 overflow-auto rounded-sm bg-muted p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {JSON.stringify(events, null, 2)}
+    </pre>
+  );
+}
+
+function Attachments({ blocks }: { blocks?: unknown[] }) {
+  const t = useT();
+  if (!blocks?.length) return null;
+  return (
+    <TraceCollapsible>
+      <TraceCollapsibleTrigger className="text-xs">
+        {t("acpRelay.activity.attachments", { count: blocks.length })}
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>
+        <RawContent events={blocks} />
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
+  );
+}
+
+function ExecutionStep({
+  step,
+  updates,
+}: {
+  step: RelayStep;
+  updates?: unknown[];
+}) {
+  const t = useT();
+  const line = (
+    <TraceLine status={stepLine[step.status]}>
+      <TraceIcon>
+        <StepIcon step={step} />
+      </TraceIcon>
+      <TraceTitle
+        title={step.title}
+        className="whitespace-pre-wrap [overflow-wrap:anywhere]"
+      >
+        {step.title || step.kind || step.id}
+      </TraceTitle>
+      <TraceDescription>
+        <span className="sr-only">{t(`acpRelay.steps.${step.status}`)} </span>
+        {clock(step.time, true)}
+      </TraceDescription>
+    </TraceLine>
+  );
+  if (!updates?.length) return line;
+  return (
+    <TraceCollapsible>
+      <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>
+        <RawContent events={updates} />
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
+  );
+}
+
+// Open the exact call from a request without losing the request list or filter.
+export function ACPCallLink({ id }: { id: string }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          className="shrink-0 gap-1"
+          title={t("acpRelay.activity.openCall")}
+          aria-label={t("acpRelay.activity.openCall")}
+        >
+          {t("acpRelay.title")}
+          <ChevronRight aria-hidden="true" />
+        </Button>
+      </DialogTrigger>
+      <DialogContent
+        variant="workspace"
+        className="sm:max-w-3xl"
+        aria-describedby={undefined}
+      >
+        <DialogTitle className="shrink-0 px-4 py-3 text-sm">
+          {t("acpRelay.title")} · {t("acpRelay.views.activity")}
+        </DialogTitle>
+        {open && <LinkedCall key={id} id={id} />}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function LinkedCall({ id }: { id: string }) {
+  const t = useT();
+  const { detail, error } = useCallDetail(id);
+  if (error)
+    return (
+      <FormMessage tone="error" className="m-3">
+        {t("acpRelay.activity.detailError")}
+      </FormMessage>
+    );
+  if (!detail)
+    return <LoadingState className="m-auto" label={t("common.loading")} />;
+  return (
+    <TurnDetail
+      status={null}
+      turn={detail}
+      loaded={detail}
+      busy={false}
+      showList={false}
+    />
+  );
+}
+
+function GroupSwitcher({
+  current,
+  turns,
+  shown,
+  onSelect,
+}: {
+  current: RelayTurn;
+  turns: RelayTurn[];
+  shown: RelayTurn[];
+  onSelect: (id: string) => void;
+}) {
+  const t = useT();
+  const runId = current.role?.groupRunId;
+  if (!runId) return null;
+  // History pages can overlap the live poll. Prefer the latest state per turn.
+  const byId = new Map<string, RelayTurn>();
+  for (const turn of [...shown, ...turns]) {
+    if (turn.role?.groupRunId === runId) byId.set(turn.id, turn);
+  }
+  if (byId.size < 2) return null;
+  const name = (turn: RelayTurn) => turn.role?.name || turn.agentName;
+  const siblings = [...byId.values()].sort(
+    (a, b) =>
+      Date.parse(a.started) - Date.parse(b.started) ||
+      name(a).localeCompare(name(b)) ||
+      a.id.localeCompare(b.id),
+  );
+  const groupName = current.role?.groupName || t("acpRelay.roles.group");
+  return (
+    <div
+      role="group"
+      aria-label={groupName}
+      data-slot="acp-group-switcher"
+      className="flex min-w-0 flex-wrap items-center gap-1.5"
+    >
+      <span className="flex min-w-0 max-w-full items-center gap-1 text-xs font-medium text-text-secondary">
+        <Boxes aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="truncate" title={groupName}>
+          {groupName}
+        </span>
+      </span>
+      {siblings.map((turn) => (
+        <Button
+          key={turn.id}
+          type="button"
+          size="xs"
+          className="max-w-full"
+          variant={turn.id === current.id ? "secondary" : "outline"}
+          aria-current={turn.id === current.id ? "true" : undefined}
+          title={name(turn) + " · " + turnState(turn, t)}
+          onClick={() => onSelect(turn.id)}
+        >
+          <StatusDot tone={stateTones[turn.state]} />
+          <span className="truncate">{name(turn)}</span>
+        </Button>
+      ))}
+    </div>
+  );
+}
+
 function TurnDetail({
   status,
   turn,
@@ -218,20 +519,35 @@ function TurnDetail({
   onAction,
   showList,
   onBack,
+  onRole,
+  groupSwitcher,
+  loaded,
 }: {
   status: RelayStatus | null;
   turn: RelayTurn;
   busy: boolean;
-  onAction: (action: RelayAction) => void;
+  onAction?: (action: RelayAction) => void;
   showList: boolean;
-  onBack: () => void;
+  onBack?: () => void;
+  onRole?: (id: string) => void;
+  groupSwitcher?: ReactNode;
+  loaded?: RelayCallDetail;
 }) {
   const t = useT();
+  const { detail, error } = useCallDetail(
+    status?.activity ? turn.id : undefined,
+    turn.ended,
+  );
+  const full = loaded ?? detail;
+  const steps = full?.steps ?? turn.steps;
   const permission = turn.permission;
   const active = isActive(turn);
   return (
     <Panel
-      className={cn("flex min-h-0 flex-col", showList && "@max-[720px]:hidden")}
+      className={cn(
+        "flex min-h-0 flex-1 flex-col",
+        showList && "@max-[720px]:hidden",
+      )}
       data-slot="acp-turn-detail"
     >
       <PanelHeader
@@ -240,7 +556,7 @@ function TurnDetail({
             <StatusBadge tone={stateTones[turn.state]}>
               {turnState(turn, t)}
             </StatusBadge>
-            {active && (
+            {active && onAction && (
               <Button
                 type="button"
                 size="sm"
@@ -255,16 +571,18 @@ function TurnDetail({
         }
       >
         <div className="flex min-w-0 items-center gap-2">
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost"
-            className="@[720px]:hidden"
-            aria-label={t("acpRelay.activity.back")}
-            onClick={onBack}
-          >
-            <ArrowLeft aria-hidden="true" />
-          </Button>
+          {onBack && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              className="@[720px]:hidden"
+              aria-label={t("acpRelay.activity.back")}
+              onClick={onBack}
+            >
+              <ArrowLeft aria-hidden="true" />
+            </Button>
+          )}
           <Pair status={status} turn={turn} size={18} />
           <h2 className="truncate text-sm font-semibold">
             {t("acpRelay.activity.delegatedTo", {
@@ -284,8 +602,9 @@ function TurnDetail({
           ].join(" · ")}
         </p>
       </PanelHeader>
-      <PanelBody className="grid grid-cols-1 content-start gap-5">
-        {permission && (
+      <PanelBody className="space-y-5">
+        {groupSwitcher}
+        {permission && onAction && (
           <FormMessage
             asChild
             tone="warning"
@@ -338,33 +657,51 @@ function TurnDetail({
             </section>
           </FormMessage>
         )}
-        <section className="grid grid-cols-1 gap-2">
+        {turn.role && (
+          <RoleReceipt run={turn.role} roles={status?.roles} onRole={onRole} />
+        )}
+        <section className="space-y-2">
           <h3 className="text-xs font-medium text-muted-foreground">
             {t("acpRelay.activity.task")}
           </h3>
           <p className="rounded-md bg-muted px-3 py-2 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
-            {turn.task || "—"}
+            {(full?.task ?? turn.task) || "—"}
           </p>
+          <Attachments blocks={full?.taskAttachments} />
         </section>
-        <section className="grid grid-cols-1 gap-2">
+        {error && (
+          <FormMessage tone="error">
+            {t("acpRelay.activity.detailError")}
+          </FormMessage>
+        )}
+        {full && (
+          <section className="space-y-2" data-slot="acp-reply">
+            <h3 className="text-xs font-medium text-muted-foreground">
+              {t("acpRelay.activity.reply")}
+            </h3>
+            <div className="select-text text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
+              {full.reply ||
+                t(
+                  active
+                    ? "acpRelay.activity.waitingReply"
+                    : "acpRelay.activity.noReply",
+                )}
+            </div>
+            <Attachments blocks={full.replyAttachments} />
+          </section>
+        )}
+        <section className="space-y-2">
           <h3 className="text-xs font-medium text-muted-foreground">
             {t("acpRelay.activity.progress")}
           </h3>
-          {turn.steps.length ? (
+          {steps.length ? (
             <Trace>
-              {turn.steps.map((step) => (
-                <TraceLine key={step.id} status={stepLine[step.status]}>
-                  <TraceIcon>
-                    <StepIcon step={step} />
-                  </TraceIcon>
-                  <TraceTitle title={step.title}>{step.title}</TraceTitle>
-                  <TraceDescription>
-                    <span className="sr-only">
-                      {t(`acpRelay.steps.${step.status}`)}{" "}
-                    </span>
-                    {clock(step.time, true)}
-                  </TraceDescription>
-                </TraceLine>
+              {steps.map((step) => (
+                <ExecutionStep
+                  key={step.id}
+                  step={step}
+                  updates={full?.updates?.[step.id]}
+                />
               ))}
             </Trace>
           ) : (
@@ -391,9 +728,12 @@ export function ACPRelayActivity({
   busy,
   filter,
   onFilterChange,
+  cursors,
+  onPageChange,
   selected,
   onSelect,
   onAction,
+  onRole,
   onSetup,
 }: {
   isReady: boolean;
@@ -401,12 +741,17 @@ export function ACPRelayActivity({
   busy: boolean;
   filter: ActivityFilter;
   onFilterChange: (filter: ActivityFilter) => void;
+  cursors: string[];
+  onPageChange: (next: string[]) => void;
   selected: string | null;
   onSelect: (turn: string) => void;
   onAction: (action: RelayAction) => void;
+  onRole?: (id: string) => void;
   onSetup: () => void;
 }) {
   const t = useT();
+  const { shown, count, page, pages, more, loading, error, retry } =
+    useActivityPage(status, filter, cursors);
   if (!status)
     return (
       <Panel className="h-full">
@@ -436,15 +781,21 @@ export function ACPRelayActivity({
         />
       </Panel>
     );
-  const shown = turns.filter((turn) => matches(turn, filter));
-  const chosen = shown.find((turn) => turn.id === selected);
+  // A sibling may be live but outside this page or its current filter.
+  const chosen =
+    shown.find((turn) => turn.id === selected) ??
+    turns.find(
+      (turn) =>
+        turn.id === selected &&
+        turn.role?.groupRunId &&
+        shown.some((row) => row.role?.groupRunId === turn.role?.groupRunId),
+    );
+
   const pending = pendingPermissions(shown)[0];
   const current = chosen ?? pending ?? shown[0];
   // Narrow windows show one pane. Open an actionable request on entry
   // (null), but honor an explicit return to the list ("").
   const showList = !chosen && !(selected === null && pending);
-  const count = (state: ActivityFilter) =>
-    turns.filter((turn) => matches(turn, state)).length;
   const groups: { label: string; turns: RelayTurn[] }[] = [];
   for (const turn of shown) {
     const label = dayLabel(turn.started, t);
@@ -453,7 +804,7 @@ export function ACPRelayActivity({
     else groups.push({ label, turns: [turn] });
   }
   return (
-    <SplitWorkspace className="grid-rows-[minmax(0,1fr)] overflow-hidden @[720px]:grid-cols-[minmax(21rem,2fr)_minmax(0,3fr)]">
+    <SplitWorkspace className="flex-1 grid-rows-[minmax(0,1fr)] overflow-hidden @[720px]:grid-cols-[minmax(21rem,2fr)_minmax(0,3fr)]">
       <Panel
         className={cn(
           "@container/acp-turns flex min-h-0 flex-col",
@@ -476,11 +827,20 @@ export function ACPRelayActivity({
           />
         </PanelHeader>
         <div
-          key={filter}
+          key={filter + page}
           className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
           data-tab-scroller
         >
-          {groups.length ? (
+          {loading ? (
+            <LoadingState className="w-full py-6" label={t("common.loading")} />
+          ) : error ? (
+            <FormMessage tone="error" className="m-3">
+              {error}
+              <Button type="button" variant="outline" size="sm" onClick={retry}>
+                {t("common.retry")}
+              </Button>
+            </FormMessage>
+          ) : groups.length ? (
             groups.map((group) => (
               <section key={group.label}>
                 <h3 className="border-b bg-muted/40 px-4 py-1 text-micro text-muted-foreground">
@@ -489,6 +849,8 @@ export function ACPRelayActivity({
                 <ul>
                   {group.turns.map((turn) => {
                     const chosen = turn.id === current?.id;
+                    const route = `${callSource(turn)} → ${callTarget(turn)}`;
+                    const context = `${directoryName(turn.directory)} · ${clock(turn.started)}`;
                     return (
                       <TurnRow
                         key={turn.id}
@@ -503,8 +865,29 @@ export function ACPRelayActivity({
                           >
                             {turn.task || "—"}
                           </span>
-                          <span className="block truncate text-xs text-text-secondary">
-                            {`${callSource(turn)} → ${callTarget(turn)} · ${directoryName(turn.directory)} · ${clock(turn.started)}`}
+                          <span className="flex min-w-0 items-center gap-1 text-xs text-text-secondary">
+                            {turn.role?.groupName && (
+                              <Badge
+                                variant="secondary"
+                                className="max-w-[42%]"
+                                title={turn.role.groupName}
+                              >
+                                <Boxes
+                                  aria-hidden="true"
+                                  className="shrink-0"
+                                />
+                                <span className="truncate">
+                                  {turn.role.groupName}
+                                </span>
+                              </Badge>
+                            )}
+                            <span
+                              className="truncate"
+                              title={route + " · " + context}
+                            >
+                              {turn.role?.groupName ? callTarget(turn) : route}{" "}
+                              · {context}
+                            </span>
                           </span>
                         </span>
                         {turn.state !== "permission" && (
@@ -537,12 +920,40 @@ export function ACPRelayActivity({
             </p>
           )}
         </div>
+        {pages > 1 && (
+          <PanelFooter className="shrink-0 justify-center px-2 py-1">
+            <PaginationControls
+              label={t("acpRelay.views.activity")}
+              currentPage={page}
+              pageCount={pages}
+              hasNext={more}
+              onPageChange={(next) =>
+                onPageChange(
+                  next < page
+                    ? cursors.slice(0, next)
+                    : [...cursors.slice(0, page), shown[shown.length - 1].id],
+                )
+              }
+            />
+          </PanelFooter>
+        )}
       </Panel>
       {current ? (
         <TurnDetail
           key={current.id}
           status={status}
           turn={current}
+          groupSwitcher={
+            current.role?.groupRunId && (
+              <GroupSwitcher
+                current={current}
+                turns={turns}
+                shown={shown}
+                onSelect={onSelect}
+              />
+            )
+          }
+          onRole={onRole}
           busy={busy}
           onAction={onAction}
           showList={showList}

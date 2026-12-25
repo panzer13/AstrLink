@@ -72,6 +72,9 @@ const bridgeMocks = vi.hoisted(() => ({
   listAccessTokenUsage: vi.fn().mockResolvedValue({ items: [] }),
   listServices: vi.fn(),
   getServicePackages: vi.fn().mockResolvedValue([]),
+  updateServicePackage: vi.fn(),
+  updateServicePackageStrategy: vi.fn(),
+  PACKAGE_STRATEGIES: ["auto", "preferred", "soonest_reset", "most_remaining"],
   listPrivacyModelInstallations: vi.fn(),
   listPrivacyPolicies: vi.fn(),
   listPlugins: vi.fn(async () => ({ plugins: [] })),
@@ -132,6 +135,8 @@ const updateMocks = vi.hoisted(() => ({
   get: vi.fn(),
   listen: vi.fn(),
   info: vi.fn(),
+  warning: vi.fn(),
+  dismiss: vi.fn(),
 }));
 vi.mock("./update-bridge", () => ({
   getAppUpdateStatus: updateMocks.get,
@@ -144,7 +149,15 @@ vi.mock("./update-bridge", () => ({
 }));
 vi.mock("sonner", async (importOriginal) => {
   const original = await importOriginal<typeof import("sonner")>();
-  return { ...original, toast: { ...original.toast, info: updateMocks.info } };
+  return {
+    ...original,
+    toast: {
+      ...original.toast,
+      info: updateMocks.info,
+      warning: updateMocks.warning,
+      dismiss: updateMocks.dismiss,
+    },
+  };
 });
 
 vi.mock("./bridge", () => bridgeMocks);
@@ -177,6 +190,12 @@ import {
 import { defaultFailurePolicy } from "./failure-policy-model";
 import { defaultPrivacyKindRules } from "./privacy-policy-model";
 import { ONBOARDING_STORAGE_KEY } from "./use-onboarding";
+import {
+  ASTRLINK_GUARD_CATALOG_ID,
+  ASTRLINK_GUARD_REPO_ID,
+  GUARD_LOW_CONFIDENCE_DISMISSED_KEY,
+  GUARD_LOW_CONFIDENCE_TOAST_ID,
+} from "./privacy-guard-confidence";
 import { settleClosedLayer } from "./lib/test-layer-settle";
 import {
   parseClientConfigOverview,
@@ -551,9 +570,12 @@ describe("App workspace navigation", () => {
     updateMocks.get.mockReset().mockResolvedValue(browserUpdateSnapshot());
     updateMocks.listen.mockReset().mockResolvedValue(() => {});
     updateMocks.info.mockReset();
+    updateMocks.warning.mockReset();
+    updateMocks.dismiss.mockReset();
     modelUpdate.current = null;
 
     localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+    localStorage.removeItem(GUARD_LOW_CONFIDENCE_DISMISSED_KEY);
     (
       globalThis as typeof globalThis & {
         IS_REACT_ACT_ENVIRONMENT?: boolean;
@@ -814,6 +836,7 @@ describe("App workspace navigation", () => {
 
   afterEach(async () => {
     localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+    localStorage.removeItem(GUARD_LOW_CONFIDENCE_DISMISSED_KEY);
     await act(async () => {
       root.unmount();
     });
@@ -1734,6 +1757,182 @@ describe("App workspace navigation", () => {
     expect(updateMocks.info).toHaveBeenCalledTimes(2);
   });
 
+  it("warns at the shell when AstrLink Guard is enabled below 0.80 and syncs fix or dismiss", async () => {
+    const guardID = "model_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const guardPolicy = (minConfidence: number) => ({
+      policy: {
+        id: "policy_privacy_default",
+        name: "隐私保护",
+        enabled: true,
+        priority: 0,
+        detector: "local_model" as const,
+        local_model_id: guardID,
+        min_confidence: minConfidence,
+        regex_source: "builtin" as const,
+        custom_regex_rules: [],
+        request_action: "redact" as const,
+        response_action: "allow" as const,
+        response_restore: true,
+        kind_rules: defaultPrivacyKindRules(),
+        allowlist_rules: [],
+        restore_tool_arguments: true,
+        placeholder_notice: true,
+        skip_tool_declarations: false,
+        inspect_additional_tools: false,
+        match: {},
+      },
+      etag: `"sha256:${"a".repeat(64)}"`,
+    });
+    const guardInstall = {
+      id: guardID,
+      source: "catalog" as const,
+      catalog_id: ASTRLINK_GUARD_CATALOG_ID,
+      catalog_source: "official" as const,
+      name: "AstrLink Guard",
+      license: "Apache-2.0",
+      languages: ["zh", "en"],
+      repo_id: ASTRLINK_GUARD_REPO_ID,
+      revision: "a".repeat(40),
+      variant_id: "cpu_int8",
+      variant_name: "CPU INT8",
+      quantization: "int8",
+      adapter: "hf_token_classification" as const,
+      status: "ready" as const,
+      bytes_downloaded: 38_971_636,
+      bytes_total: 38_971_636,
+      estimated_ram_bytes: 268_435_456,
+      error: null,
+      label_mapping: {},
+      installed_at: "2026-12-22T00:00:00Z",
+      preparation: null,
+    };
+    bridgeMocks.getPrivacyPolicy.mockResolvedValue(guardPolicy(0.6));
+    bridgeMocks.listPrivacyModelInstallations.mockResolvedValue({
+      items: [guardInstall],
+    });
+    bridgeMocks.updatePrivacyPolicy.mockResolvedValue(guardPolicy(0.8));
+
+    await renderApp();
+
+    const expected =
+      "AstrLink Guard 按 0.80 置信度设计，当前最低置信度为 0.60，偏低容易引起误报。";
+    const safetyMark = () =>
+      button("安全")
+        .querySelector('[role="status"]')
+        ?.getAttribute("aria-label");
+
+    expect(safetyMark()).toBe(expected);
+    expect(updateMocks.warning).toHaveBeenCalledOnce();
+    expect(updateMocks.warning.mock.calls[0][0]).toBe(expected);
+    expect(updateMocks.warning.mock.calls[0][1].action.label).toBe("去调整");
+    expect(updateMocks.warning.mock.calls[0][1].cancel.label).toBe("不再提醒");
+
+    // Clicking Adjust opens Safety directly on Detection & Restore and dismisses the toast.
+    await act(async () =>
+      updateMocks.warning.mock.calls[0][1].action.onClick(),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(workspaceHeading().textContent).toBe("隐私保护");
+    const detectionTab = [
+      ...container.querySelectorAll<HTMLElement>('[role="tab"]'),
+    ].find((tab) => tab.textContent?.trim() === "检测与还原");
+    expect(detectionTab?.getAttribute("aria-selected")).toBe("true");
+    expect(updateMocks.dismiss).toHaveBeenCalledWith(
+      GUARD_LOW_CONFIDENCE_TOAST_ID,
+    );
+    expect(
+      container.querySelector('[data-testid="guard-low-confidence-warning"]'),
+    ).not.toBeNull();
+
+    // Raising to 0.80 on Safety immediately clears the sidebar mark too.
+    await act(async () => {
+      button("设为 0.80").click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(safetyMark()).toBeUndefined();
+    expect(
+      container.querySelector('[data-testid="guard-low-confidence-warning"]'),
+    ).toBeNull();
+  });
+
+  it("lets the shell toast dismiss the Guard low-confidence reminder permanently", async () => {
+    const guardID = "model_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    bridgeMocks.getPrivacyPolicy.mockResolvedValue({
+      policy: {
+        id: "policy_privacy_default",
+        name: "隐私保护",
+        enabled: true,
+        priority: 0,
+        detector: "local_model",
+        local_model_id: guardID,
+        min_confidence: 0.6,
+        regex_source: "builtin",
+        custom_regex_rules: [],
+        request_action: "redact",
+        response_action: "allow",
+        response_restore: true,
+        kind_rules: defaultPrivacyKindRules(),
+        allowlist_rules: [],
+        restore_tool_arguments: true,
+        placeholder_notice: true,
+        skip_tool_declarations: false,
+        inspect_additional_tools: false,
+        match: {},
+      },
+      etag: `"sha256:${"a".repeat(64)}"`,
+    });
+    bridgeMocks.listPrivacyModelInstallations.mockResolvedValue({
+      items: [
+        {
+          id: guardID,
+          source: "catalog",
+          catalog_id: ASTRLINK_GUARD_CATALOG_ID,
+          catalog_source: "official",
+          name: "AstrLink Guard",
+          license: "Apache-2.0",
+          languages: ["zh", "en"],
+          repo_id: ASTRLINK_GUARD_REPO_ID,
+          revision: "a".repeat(40),
+          variant_id: "cpu_int8",
+          variant_name: "CPU INT8",
+          quantization: "int8",
+          adapter: "hf_token_classification",
+          status: "ready",
+          bytes_downloaded: 38_971_636,
+          bytes_total: 38_971_636,
+          estimated_ram_bytes: 268_435_456,
+          error: null,
+          label_mapping: {},
+          installed_at: "2026-12-22T00:00:00Z",
+          preparation: null,
+        },
+      ],
+    });
+
+    await renderApp();
+
+    expect(updateMocks.warning).toHaveBeenCalledOnce();
+    await act(async () =>
+      updateMocks.warning.mock.calls[0][1].cancel.onClick(),
+    );
+    expect(localStorage.getItem(GUARD_LOW_CONFIDENCE_DISMISSED_KEY)).toBe("1");
+    expect(button("安全").querySelector('[role="status"]')).toBeNull();
+
+    // Opening Safety does not show the banner either.
+    await act(async () => button("安全").click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector('[data-testid="guard-low-confidence-warning"]'),
+    ).toBeNull();
+  });
+
   it("switches between overview, token manager, safety, service list, and create pages", async () => {
     await renderApp();
 
@@ -2551,5 +2750,106 @@ describe("App workspace navigation", () => {
     await act(async () => footerLink.click());
     expect(workspace.getAttribute("data-page")).toBe("modelStats");
     expect(button("概览").getAttribute("aria-current")).toBe("page");
+  });
+
+  it("opens subscription accounts workspace, keeps Providers active, and stays on page after toggling an account", async () => {
+    const codexA = {
+      id: "service_codex_a",
+      name: "Codex A",
+      kind: "codex_subscription" as const,
+      enabled: true,
+      models: ["gpt-5"],
+      capabilities: [],
+      subscription: {
+        provider: "openai_codex" as const,
+        status: "connected" as const,
+        account_hint: "work-a",
+      },
+      created_at: "2026-10-01T00:00:00Z",
+      updated_at: "2026-10-01T00:00:00Z",
+    };
+    const codexB = {
+      ...codexA,
+      id: "service_codex_b",
+      name: "Codex B",
+      subscription: {
+        provider: "openai_codex" as const,
+        status: "connected" as const,
+        account_hint: "work-b",
+      },
+    };
+    bridgeMocks.listServices.mockResolvedValue({
+      items: [codexA, codexB],
+      next_cursor: null,
+    });
+    bridgeMocks.getServiceOrder.mockResolvedValue({
+      service_ids: [codexA.id, codexB.id],
+      etag: '"ord"',
+    });
+    bridgeMocks.getServicePackages.mockResolvedValue([
+      {
+        id: "subscription:codex",
+        kind: "subscription",
+        provider: "openai_codex",
+        service_ids: [codexA.id, codexB.id],
+        strategy: "auto",
+      },
+    ]);
+    bridgeMocks.getServiceUsage.mockImplementation(async (id: string) => ({
+      service_id: id,
+      fetched_at: "2026-10-01T12:00:00Z",
+      plan_type: id === codexA.id ? "pro" : "plus",
+      primary: { used_percent: 25, limit_window_seconds: 18_000 },
+    }));
+    bridgeMocks.getService.mockResolvedValueOnce({
+      service: codexB,
+      etag: '"e1"',
+    });
+    bridgeMocks.updateService.mockResolvedValueOnce({
+      service: { ...codexB, enabled: false },
+      etag: '"e2"',
+    });
+
+    await renderApp();
+    await act(async () => button("提供商").click());
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    const manageAll = container.querySelector<HTMLButtonElement>(
+      '[data-testid="subscription-manage-all"]',
+    );
+    if (!manageAll) throw new Error("Missing subscription-manage-all button");
+    await act(async () => manageAll.click());
+
+    const workspace = container.querySelector<HTMLElement>(
+      '[data-slot="workspace"]',
+    )!;
+    expect(workspace.getAttribute("data-page")).toBe("subscriptionAccounts");
+    expect(workspace.className).toContain("overflow-hidden");
+    expect(workspaceHeading().textContent).toBe("订阅账号");
+    expect(button("提供商").getAttribute("aria-current")).toBe("page");
+
+    // Toggling an account switch must keep the user on SubscriptionAccountsView.
+    const switchBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="package-account"][aria-label="Codex B"] [role="switch"]',
+    )!;
+    await act(async () => switchBtn.click());
+    for (let i = 0; i < 4; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(workspace.getAttribute("data-page")).toBe("subscriptionAccounts");
+
+    // Clicking back returns to the Services list cleanly.
+    const backBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="提供商"]',
+    )!;
+    await act(async () => backBtn.click());
+    expect(workspace.getAttribute("data-page")).toBe("list");
+    expect(button("提供商").getAttribute("aria-current")).toBe("page");
   });
 });

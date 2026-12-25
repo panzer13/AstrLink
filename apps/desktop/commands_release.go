@@ -1,24 +1,24 @@
 package main
 
 import (
-	"context"
 	"log"
 	"net/http"
 	"path/filepath"
 
-	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/netproxy"
-
+	"github.com/QuantumNous/astrlink/desktop/internal/bridge"
+	"github.com/QuantumNous/astrlink/desktop/internal/buildinfo"
 	"github.com/QuantumNous/astrlink/desktop/internal/control"
 	"github.com/QuantumNous/astrlink/desktop/internal/core"
 	"github.com/QuantumNous/astrlink/desktop/internal/host"
+	"github.com/QuantumNous/astrlink/desktop/internal/netproxy"
 	"github.com/QuantumNous/astrlink/desktop/internal/prefs"
+	"github.com/QuantumNous/astrlink/desktop/internal/shell"
 	"github.com/QuantumNous/astrlink/desktop/internal/updates"
 )
 
 // registerReleaseCommands binds the services of app and privacy model
 // updates (src/native-host/commands-release.ts).
-func registerReleaseCommands(h *host.Host) {
+func registerReleaseCommands(router bridge.Router, h *host.Host) error {
 	models := &updates.ModelUpdates{
 		Source: updates.CoreModels{Privacy: control.Privacy{API: &control.API{Caller: h}}},
 		Ready:  func() bool { return coreReady(h) },
@@ -43,33 +43,36 @@ func registerReleaseCommands(h *host.Host) {
 	h.OnPrivacyReleasesRead(models.Recheck)
 	release := updates.NewRelease(models)
 	h.OnStarted(func() {
+		go updates.CleanLegacyLeftovers()
 		app := newAppUpdates(h)
 		updates.Attach(release, app)
-		go app.Run(context.Background())
-		go models.Run(context.Background())
+		go app.Run(shell.Context())
+		go models.Run(shell.Context())
 	})
-	mygo.Bind(release)
+	return router.Bind(release)
 }
 
 // newAppUpdates builds the app updater once the host has its preferences
 // and Core.
 func newAppUpdates(h *host.Host) *updates.Manager {
-	cache, err := mygo.App.Path(mygo.PathCache)
+	cache, err := shell.CacheDir()
 	if err != nil {
 		log.Printf("astrlink: unable to resolve the cache directory: %v", err)
 	}
+	return updates.NewManager(appUpdateConfig(h, buildinfo.Current(), cache, updates.PublicKey()))
+}
+
+func appUpdateConfig(h *host.Host, profile buildinfo.Profile, cache, publicKey string) updates.Config {
 	store := h.PreferencesStore()
-	return updates.NewManager(updates.Config{
-		CurrentVersion:   mygo.App.Version(),
+	cfg := updates.Config{
+		CurrentVersion:   profile.Version,
 		Platform:         host.PlatformName(),
 		Arch:             updates.Arch(),
 		Target:           updates.Target(),
-		Development:      mygo.IsDev(),
+		Development:      profile.Development,
 		InstallSupported: updates.InstallSupported(),
-		PublicKey:        updates.PublicKey(),
+		PublicKey:        publicKey,
 		CacheDir:         filepath.Join(cache, "updates"),
-		Preferences:      store.Values,
-		SaveUpdates:      store.ReplaceUpdates,
 		Publish: func(snapshot updates.UpdateSnapshot) {
 			if main := h.MainWindow(); main != nil {
 				if err := host.AppUpdateStatus.Emit(main, snapshot); err != nil {
@@ -78,16 +81,18 @@ func newAppUpdates(h *host.Host) *updates.Manager {
 			}
 		},
 		Announce: func(kind, version string) {
-			if mainWindowAttended(h) {
+			if mainWindowAttended(h) || store == nil {
 				return
 			}
 			locale := store.Values().Locale
 			showNotification(prefs.T(locale, "about.phase."+kind),
 				prefs.T(locale, "about."+kind+"Notification", "version", version))
 		},
-		Core:     h.CoreManager(),
-		Updater:  updates.MyGo{},
-		Relaunch: func() { mygo.App.Relaunch() },
+		Core:             h.CoreManager(),
+		Updater:          updates.ArchiveUpdater{},
+		Quit:             shell.Quit,
+		Relaunch:         shell.Relaunch,
+		RelaunchAppImage: shell.RelaunchAppImage,
 		Transport: func(useSystemProxy bool) http.RoundTripper {
 			transport := netproxy.Transport().Clone()
 			if !useSystemProxy {
@@ -95,7 +100,12 @@ func newAppUpdates(h *host.Host) *updates.Manager {
 			}
 			return transport
 		},
-	})
+	}
+	if store != nil {
+		cfg.Preferences = store.Values
+		cfg.SaveUpdates = store.ReplaceUpdates
+	}
+	return cfg
 }
 
 func coreReady(h *host.Host) bool {
@@ -115,7 +125,7 @@ func mainWindowAttended(h *host.Host) bool {
 }
 
 func showNotification(title, body string) {
-	if err := mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: body}).Show(); err != nil {
+	if err := shell.Notify(shell.Context(), shell.NotificationOptions{Title: title, Body: body}); err != nil {
 		log.Printf("astrlink: unable to show a notification: %v", err)
 	}
 }

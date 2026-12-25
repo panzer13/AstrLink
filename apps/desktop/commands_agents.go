@@ -7,24 +7,26 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
-
+	"github.com/QuantumNous/astrlink/core/clientupdates"
 	"github.com/QuantumNous/astrlink/desktop/internal/acplink"
 	"github.com/QuantumNous/astrlink/desktop/internal/agents"
+	"github.com/QuantumNous/astrlink/desktop/internal/bridge"
 	cc "github.com/QuantumNous/astrlink/desktop/internal/clientconfig"
-	"github.com/QuantumNous/astrlink/desktop/internal/clientupdates"
 	"github.com/QuantumNous/astrlink/desktop/internal/control"
 	"github.com/QuantumNous/astrlink/desktop/internal/host"
 	"github.com/QuantumNous/astrlink/desktop/internal/imports"
 	"github.com/QuantumNous/astrlink/desktop/internal/instance"
 	"github.com/QuantumNous/astrlink/desktop/internal/keystore"
+	"github.com/QuantumNous/astrlink/desktop/internal/netproxy"
 	"github.com/QuantumNous/astrlink/desktop/internal/prefs"
 	"github.com/QuantumNous/astrlink/desktop/internal/realpath"
+	"github.com/QuantumNous/astrlink/desktop/internal/shell"
 	"github.com/QuantumNous/astrlink/desktop/internal/ui"
 	"github.com/QuantumNous/astrlink/desktop/internal/wsl"
 )
@@ -34,7 +36,7 @@ import (
 // (src/native-host/commands-agents.ts). Once the host started, astrlink://
 // links reach the provider import, and the instance that is not isolated
 // refreshes the agent tools AstrLink installed.
-func registerAgentCommands(h *host.Host) {
+func registerAgentCommands(router bridge.Router, h *host.Host) error {
 	api := &control.API{Caller: h}
 	services := control.Services{API: api}
 	links := imports.NewProviderImports(instance.FromEnvironment().LinkScheme())
@@ -44,15 +46,25 @@ func registerAgentCommands(h *host.Host) {
 			if err := host.LocalClientStatus.Broadcast(snapshot); err != nil {
 				log.Printf("astrlink: unable to publish the local client status: %v", err)
 			}
-		})
+		},
+		clientupdates.WithHTTPClient(func(mode clientupdates.ProxyMode) *http.Client {
+			transport := netproxy.Transport().Clone()
+			if mode == clientupdates.ProxyDirect {
+				transport.Proxy = nil
+			}
+			return &http.Client{Transport: transport, Timeout: clientupdates.FetchTimeout}
+		}),
+	)
 	gateway := clientGateway{host: h, tokens: control.Tokens{API: api}, pricing: control.Pricing{API: api}}
-	mygo.Bind(
+	if err := router.Bind(
 		AgentTools{host: h},
 		ProviderImport{imports: links, services: services},
 		LocalImport{host: h, imports: imports.NewLocalImports(), services: services},
 		LocalClients{manager: clients},
 		Terminal{host: h, gateway: gateway},
-	)
+	); err != nil {
+		return err
+	}
 	h.OnStarted(func() {
 		// The main window is up, so a link, even the launch one, shows its
 		// confirmation there.
@@ -64,6 +76,7 @@ func registerAgentCommands(h *host.Host) {
 			go syncAgentInstalls(h)
 		}
 	})
+	return nil
 }
 
 func preferences(h *host.Host) prefs.Preferences {
@@ -79,24 +92,37 @@ func preferences(h *host.Host) prefs.Preferences {
 // agent tools in the desktop user's home and in WSL homes.
 type AgentTools struct{ host *host.Host }
 
-const acpRelayPath = "/control/v1/acp-relay"
-
 // PickRelayExecutable lets the operator register a local ACP program outside PATH.
 func (AgentTools) PickRelayExecutable() (*string, error) {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{})
-	if err != nil || len(paths) == 0 {
-		return nil, err
-	}
-	return &paths[0], nil
+	return shell.PickPath(false, "")
 }
 
 func (a AgentTools) RelayStatus(ctx context.Context) (json.RawMessage, error) {
-	res, err := control.Send(ctx, a.host, control.Request{Method: http.MethodGet, Path: acpRelayPath})
+	res, err := control.Send(ctx, a.host, control.Request{Method: http.MethodGet, Path: control.ACPRelayPath})
+	return res.Body, err
+}
+
+func (a AgentTools) RelayHistory(ctx context.Context, filter, before string) (json.RawMessage, error) {
+	query := url.Values{"view": {"history"}, "filter": {filter}, "before": {before}}
+	res, err := control.Send(ctx, a.host, control.Request{Method: http.MethodGet, Path: control.ACPRelayPath + "?" + query.Encode()})
+	return res.Body, err
+}
+
+func (a AgentTools) RelayDetail(ctx context.Context, turn string) (json.RawMessage, error) {
+	res, err := control.Send(ctx, a.host, control.Request{Method: http.MethodGet, Path: control.ACPRelayDetailPrefix + url.QueryEscape(turn)})
 	return res.Body, err
 }
 
 func (a AgentTools) RelayAction(ctx context.Context, action json.RawMessage) (json.RawMessage, error) {
-	res, err := control.Send(ctx, a.host, control.Request{Method: http.MethodPost, Path: acpRelayPath, Body: action})
+	body, err := a.sendRelayAction(ctx, action)
+	if err != nil {
+		return body, err
+	}
+	return a.completeACPChange(ctx, action, body)
+}
+
+func (a AgentTools) sendRelayAction(ctx context.Context, action json.RawMessage) (json.RawMessage, error) {
+	res, err := control.Send(ctx, a.host, control.Request{Method: http.MethodPost, Path: control.ACPRelayPath, Body: action})
 	return res.Body, err
 }
 
@@ -115,7 +141,7 @@ func (a AgentTools) relayLauncher() (acplink.StdioLauncher, string, error) {
 }
 
 func installRelayLauncher(home string) error {
-	resources, err := mygo.App.Path(mygo.PathResources)
+	resources, err := shell.Resources()
 	if err != nil {
 		return err
 	}
@@ -237,7 +263,7 @@ func agentInstallContext(h *host.Host, reach wsl.Reach) (*agents.InstallContext,
 	}
 	// Install reports a missing sidecar itself; status and uninstall do not
 	// need it.
-	resources, _ := mygo.App.Path(mygo.PathResources)
+	resources, _ := shell.Resources()
 	cli, _ := agents.ResolveSidecar(resources, "astrlink-cli")
 	data, pins := guardedPaths(h.Directories())
 	return &agents.InstallContext{
@@ -452,17 +478,13 @@ func (Terminal) PickTerminalDirectory(start *string) (*string, error) { return p
 // pickFolder asks for a folder, starting at start when it is one. It
 // returns nil when the operator canceled.
 func pickFolder(start *string) (*string, error) {
-	options := mygo.OpenDialogOptions{Directory: true}
+	var dir string
 	if start != nil {
 		if info, err := os.Stat(*start); err == nil && info.IsDir() {
-			options.DefaultPath = *start
+			dir = *start
 		}
 	}
-	paths, err := mygo.Dialog.Open(options)
-	if err != nil || len(paths) == 0 {
-		return nil, err
-	}
-	return &paths[0], nil
+	return shell.PickPath(true, dir)
 }
 
 // OpenServiceTerminal opens request.Terminal in request.Directory running

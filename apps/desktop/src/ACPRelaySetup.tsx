@@ -28,7 +28,6 @@ import {
   type ApprovalPolicy,
   type AgentInstallStatus,
   type AgentToolStatus,
-  type AgentToolTarget,
 } from "./agent-install-model";
 import {
   catalogClientName,
@@ -380,19 +379,6 @@ function editorLine(
   };
 }
 
-/** Tools that share one skill directory install together. */
-function installTargets(tool: AgentToolStatus, tools: AgentToolStatus[]) {
-  const group = sharedSkillTools.includes(tool.id)
-    ? tools.filter(
-        (item) =>
-          item.detected &&
-          item.wsl === tool.wsl &&
-          sharedSkillTools.includes(item.id),
-      )
-    : [tool];
-  return group.map(({ id, wsl }): AgentToolTarget => ({ id, wsl }));
-}
-
 function delegateInstalled(tool: AgentToolStatus) {
   return tool.skills.some(
     (skill) => skill.id === "acp-delegate" && skill.installed,
@@ -409,12 +395,14 @@ function toolName(tool: AgentToolStatus, t: Translate) {
 function DelegateRow({
   tool,
   shared,
+  hasRoles,
   instance,
   busy,
   onInstall,
 }: {
   tool: AgentToolStatus;
   shared: RelayRoute[];
+  hasRoles: boolean;
   instance: RelayStatus["instance"];
   busy: boolean;
   onInstall: () => void;
@@ -520,6 +508,19 @@ function DelegateRow({
           ref={preview}
           className="grid w-full min-w-0 grid-cols-1 gap-2 rounded-md bg-muted p-3 [&_strong]:truncate"
         >
+          {hasRoles && (
+            <CopyableValue
+              variant="block"
+              label={t("acpRelay.roles.auto")}
+              value={t(
+                instance === "dev"
+                  ? "acpRelay.delegate.devAutoPrompt"
+                  : "acpRelay.delegate.autoPrompt",
+              )}
+              placeholder=""
+              copyLabel={t("acpRelay.delegate.copy")}
+            />
+          )}
           {shared.length > 1 && (
             <>
               <p id={labelId} className="text-xs text-text-secondary">
@@ -606,7 +607,7 @@ function FirstUse({
   const agent = sample[0] ?? "Codex";
   return (
     <div
-      className="grid min-h-0 flex-1 content-start gap-3 p-3 @[720px]:overflow-y-auto @[720px]:overscroll-contain"
+      className="min-h-0 flex-1 space-y-3 p-3 @[720px]:overflow-y-auto @[720px]:overscroll-contain"
       data-tab-scroller
     >
       <section className="grid gap-2 rounded-md border p-4">
@@ -801,6 +802,7 @@ function CallersPanel({
                     key={`${tool.wsl ?? ""}/${tool.id}`}
                     tool={tool}
                     shared={ready}
+                    hasRoles={!!status.roles?.some((role) => role.available)}
                     instance={status.instance}
                     busy={busy}
                     onInstall={() => onInstall(tool)}
@@ -886,15 +888,7 @@ export function ACPRelaySetup({
             ...(changeWatch && currentSkill?.pi_extension_path
               ? [currentSkill.pi_extension_path]
               : []),
-            ...tools.tools
-              .filter((tool) =>
-                installTargets(install, tools.tools).some(
-                  (target) => target.id === tool.id && target.wsl === tool.wsl,
-                ),
-              )
-              .flatMap((tool) => tool.skills)
-              .filter((skill) => skill.id === "acp-delegate")
-              .flatMap((skill) => skill.preview_paths),
+            ...(currentSkill?.preview_paths ?? []),
           ]),
         ]
       : [];
@@ -905,11 +899,16 @@ export function ACPRelaySetup({
     try {
       await installAgentDebug(
         ["acp-delegate"],
-        installTargets(install, tools.tools).map((target) => ({
-          ...target,
-          approval: policy,
-          ...(target.id === "pi" && changeWatch ? { pi_extension: watch } : {}),
-        })),
+        [
+          {
+            id: install.id,
+            wsl: install.wsl,
+            approval: policy,
+            ...(install.id === "pi" && changeWatch
+              ? { pi_extension: watch }
+              : {}),
+          },
+        ],
       );
       notify.success(
         t("acpRelay.delegate.done", { tool: toolName(install, t) }),

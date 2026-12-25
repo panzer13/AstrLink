@@ -16,7 +16,14 @@ import (
 	"github.com/QuantumNous/astrlink/core/clientcatalog"
 )
 
-const usage = `usage: astrlink-acp [--instance default|dev | --remote profile] list
+const usage = `usage: astrlink-acp [--instance default|dev] role list | show ID | create|update|enable|disable|delete ID --plan [--from-stdin] [--if-revision REV] [--json]
+       astrlink-acp run --role ID [--selection auto|named] [--reason TEXT] [--if-revision REV] [--model ID] [--effort ID] [--caller TOOL] [--approval desktop|caller] [--async] -- TASK
+       astrlink-acp access list | show ID | probe ID [--as caller|executor] [--model ID] | set ID --caller on|off | set ID --executor on|off | set ID --from-stdin | editor zed|jetbrains --routes ID,... (changes require --plan)
+       astrlink-acp change apply|status ID [--json]
+       astrlink-acp role create ID --name NAME --executor ROUTE --when TEXT [--instructions TEXT] [--model ID] [--effort ID] [--mode ID] [--approval manual|caller|auto] --plan
+       astrlink-acp role create ID --name NAME --members ROLE,ROLE --when TEXT [--instructions TEXT] --plan
+       astrlink-acp role update ID [--members ROLE,ROLE] [--name NAME] [--executor ROUTE] [--when TEXT] [--instructions TEXT] [--model ID] [--effort ID] [--mode ID] [--approval manual|caller|auto] [--if-revision REV] --plan
+       astrlink-acp [--instance default|dev | --remote profile] list
        astrlink-acp [--instance default|dev] stdio <route-id> | run <route-id> [--cwd directory] [--session id] [--caller tool] [--approval desktop|caller] [--async] -- <task>
        astrlink-acp [--instance default|dev | --remote profile] permit allow|deny|ask <ticket>
        astrlink-acp login <https://server> [--name profile] [--token-file file]
@@ -29,6 +36,7 @@ const usage = `usage: astrlink-acp [--instance default|dev | --remote profile] l
        astrlink-acp [--instance default|dev | --remote profile] wait <task-id> [--timeout seconds] [--after cursor]
        astrlink-acp [--instance default|dev | --remote profile] watch <task-id> [--once] [--after cursor]
        astrlink-acp [--instance default|dev | --remote profile] approve|deny|ask <task-id> <request-id>
+Group roles require --async and run 2 to 8 single roles in parallel.
 With --async the relay keeps the task alive. Use wait for approvals and completion, and result for the final output.
 Use watch for a stream of notification lines. Use watch --once for one event without periodic progress replies.
 Use a dedicated ACP token via --token-file or ASTRLINK_ACP_TOKEN, never an inference key.
@@ -106,9 +114,26 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 			return answer.Task, nil
 		})
 	}
+	if h.Mode == "role" || h.Mode == "access" || h.Mode == "change" {
+		if *remote != "" {
+			return errors.New("configuration commands are local only")
+		}
+		q, err := parseConfig(args, input, log)
+		if err != nil {
+			return err
+		}
+		h.Mode, h.Config = "config", q
+		if q.Resource == "role" && (q.Operation == "list" || q.Operation == "show") {
+			h.Directory, err = os.Getwd()
+			if err != nil {
+				return err
+			}
+		}
+	}
 	var task, session string
 	var async bool
 	switch h.Mode {
+	case "config":
 	case "status", "result", "cancel", "wait", "approve", "deny", "ask":
 		if err := parseTaskCommand(&h, args, log); err != nil {
 			return err
@@ -127,6 +152,14 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 			return errors.New(usage)
 		}
 		h.Agent = args[1]
+		if h.Mode == "run" && h.Agent == "--role" {
+			if *remote != "" || len(args) < 3 || !routeID.MatchString(args[2]) {
+				return errors.New("expected a local role ID after --role")
+			}
+			h.Role = &RoleRequest{ID: args[2]}
+			h.Agent = ""
+			args = args[1:]
+		}
 		var cwd string
 		if *remote == "" {
 			var err error
@@ -148,6 +181,13 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 			reviewer = "web"
 		}
 		if h.Mode == "run" {
+			if q := h.Role; q != nil {
+				opts.StringVar(&q.Selection, "selection", "named", "auto or named")
+				opts.StringVar(&q.Reason, "reason", "", "short role fit summary")
+				opts.StringVar(&q.Revision, "if-revision", "", "expected role revision")
+				opts.StringVar(&q.Model, "model", "", "one-off model ID")
+				opts.StringVar(&q.Effort, "effort", "", "one-off thinking level ID")
+			}
 			opts.BoolVar(&async, "async", false, "run in the relay and return a task ID")
 			opts.Func("caller", "calling tool name or ID for local activity", func(name string) error {
 				client, ok := clientcatalog.Identify(name)
@@ -168,7 +208,14 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 		if h.Mode == "run" {
 			switch h.Approval {
 			case reviewer:
+				// An omitted flag inherits the role policy. An explicit operator
+				// choice overrides it, including for saved auto roles.
 				h.Approval = ""
+				opts.Visit(func(f *flag.Flag) {
+					if f.Name == "approval" {
+						h.Approval = "manual"
+					}
+				})
 			case "caller":
 			default:
 				return fmt.Errorf("approval must be %s or caller", reviewer)
@@ -177,7 +224,11 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 			if strings.TrimSpace(task) == "" {
 				return errors.New(usage)
 			}
-			if async {
+			if h.Role != nil && !async && h.Approval == "caller" {
+				return errors.New("use --async for caller-reviewed role tasks")
+			}
+			if async || h.Role != nil {
+				h.Foreground = !async
 				h.Mode, h.Task, h.Session = "start", task, session
 				if data, err := json.Marshal(h); err != nil || len(data)+64 > helloLimit {
 					return errors.New("async task exceeds the request limit")
@@ -200,9 +251,18 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 		if answer.Task == nil {
 			return errors.New("relay does not support asynchronous tasks")
 		}
+		if h.Role != nil && !async {
+			conn.Close()
+			return followRole(ctx, h, answer.Task.ID, output, log, *instance, find, findProfile)
+		}
 		return json.NewEncoder(output).Encode(answer.Task)
 	}
 	switch h.Mode {
+	case "config":
+		if len(answer.Config) == 0 {
+			return errors.New("configuration response missing")
+		}
+		return json.NewEncoder(output).Encode(answer.Config)
 	case "permit":
 		return nil
 	case "list":
@@ -213,19 +273,14 @@ func runWithPaths(ctx context.Context, args []string, input io.Reader, output, l
 	case "stdio":
 		return relayStdio(input, output, conn, reader)
 	}
-	return runDelegate(conn, reader, h, session, task, output, log, *remote != "")
+	return runDelegate(conn, reader, h, session, task, output, log, *remote != "", nil)
 }
 
-func runDelegate(conn net.Conn, reader *bufio.Reader, h hello, session, task string, output, log io.Writer, remote bool) error {
+func runDelegate(conn net.Conn, reader *bufio.Reader, h hello, session, task string, output, log io.Writer, remote bool, report func(SessionSettings, error)) error {
 	agent := delegate{in: reader, out: json.NewEncoder(conn), text: output, log: log, caller: h.Approval == "caller", remote: remote}
 	_ = conn.SetDeadline(time.Now().Add(adapterStartupTimeout))
-	initialized, err := agent.call("initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}})
-	if err != nil {
+	if err := agent.initialize(); err != nil {
 		return err
-	}
-	var negotiated struct{ ProtocolVersion int }
-	if json.Unmarshal(initialized, &negotiated) != nil || negotiated.ProtocolVersion != 1 {
-		return errors.New("the route did not negotiate ACP v1")
 	}
 	_ = conn.SetDeadline(time.Now().Add(time.Minute))
 	setup := map[string]any{"cwd": h.Directory, "mcpServers": []any{}}
@@ -245,6 +300,17 @@ func runDelegate(conn net.Conn, reader *bufio.Reader, h hello, session, task str
 		}
 		session = s.SessionID
 	}
+	prompt := []textBlock{{"text", task}}
+	if h.bound != nil {
+		options, err := agent.configure(session, result, h.bound.Requested)
+		report(options.Current, err)
+		if err != nil {
+			return err
+		}
+		if h.instructions != "" {
+			prompt = []textBlock{{"text", h.instructions + "\n\n"}, {"text", task}}
+		}
+	}
 	_ = conn.SetDeadline(time.Time{})
 	if agent.caller {
 		if err := json.NewEncoder(log).Encode(map[string]string{"event": "session", "sessionId": session}); err != nil {
@@ -253,7 +319,7 @@ func runDelegate(conn net.Conn, reader *bufio.Reader, h hello, session, task str
 	} else {
 		fmt.Fprintln(log, "ACP session:", session)
 	}
-	result, err = agent.call("session/prompt", map[string]any{"sessionId": session, "prompt": []textBlock{{"text", task}}})
+	result, err = agent.call("session/prompt", map[string]any{"sessionId": session, "prompt": prompt})
 	if err != nil {
 		return err
 	}
@@ -278,6 +344,10 @@ type delegate struct {
 }
 
 func (d *delegate) call(method string, params any) (json.RawMessage, error) {
+	return d.callWithUpdates(method, params, nil)
+}
+
+func (d *delegate) callWithUpdates(method string, params any, update func(json.RawMessage)) (json.RawMessage, error) {
 	d.next++
 	id := fmt.Sprint(d.next)
 	if err := d.out.Encode(map[string]any{"jsonrpc": "2.0", "id": d.next, "method": method, "params": params}); err != nil {
@@ -318,9 +388,11 @@ func (d *delegate) call(method string, params any) (json.RawMessage, error) {
 				if d.remote {
 					fmt.Fprintln(d.log, "Answer the permission request in the server web console → ACP Link → Calls.")
 				} else {
-					fmt.Fprintln(d.log, "Answer the permission request in AstrLink → ACP Link → Activity.")
+					fmt.Fprintln(d.log, "Answer the permission request in AstrLink → ACP Link → Tasks.")
 				}
 			}
+		case m.Method == "session/update" && update != nil:
+			update(m.Params)
 		case m.Method == "session/update" && method == "session/prompt":
 			var p struct {
 				Update struct {
@@ -348,6 +420,53 @@ func (d *delegate) call(method string, params any) (json.RawMessage, error) {
 					fmt.Fprintln(d.log, title)
 				}
 			}
+		}
+	}
+}
+func (d *delegate) initialize() error {
+	initialized, err := d.call("initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}})
+	if err != nil {
+		return err
+	}
+	var negotiated struct{ ProtocolVersion int }
+	if json.Unmarshal(initialized, &negotiated) != nil || negotiated.ProtocolVersion != 1 {
+		return errors.New("the route did not negotiate ACP v1")
+	}
+	return nil
+}
+
+func followRole(ctx context.Context, h hello, id string, out, log io.Writer, instance string, find, profile func(string) (string, error)) error {
+	q := hello{Mode: "wait", Client: h.Client, TaskID: id, Timeout: 30}
+	for {
+		conn, _, answer, err := connectCLI(ctx, "", instance, q, find, profile)
+		if err != nil {
+			return err
+		}
+		conn.Close()
+		t := answer.Task
+		if t == nil || t.ID != id {
+			return errors.New("unexpected role task receipt")
+		}
+		switch t.Status {
+		case "running":
+		case "awaiting_user":
+			if q.After != t.Cursor {
+				fmt.Fprintln(log, "Review the permission request in ACP Link.")
+			}
+			q.After = t.Cursor
+		case "completed":
+			if t.Output == nil {
+				if q.Mode == "result" {
+					return errors.New("missing role task output")
+				}
+				q.Mode = "result"
+				continue
+			}
+			fmt.Fprintln(log, "ACP session:", t.Session)
+			_, err = fmt.Fprintln(out, *t.Output)
+			return err
+		default:
+			return fmt.Errorf("delegation %s: %s", t.Status, t.Failure)
 		}
 	}
 }
