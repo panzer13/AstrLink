@@ -91,9 +91,7 @@ func (scanner *usageScanner) reset(protocol contract.ProtocolID, streaming bool)
 }
 
 // watchSpawns makes the scanner collect the subagent tool calls the response
-// makes, for subagents that carry no thread ids: Paseo create_agent calls,
-// T3 Code delegate_task calls, and, when deepSeek is set, DeepSeek Harness
-// subagent calls.
+// makes for Lody, Paseo, T3 Code and optionally DeepSeek Harness.
 func (scanner *usageScanner) watchSpawns(deepSeek bool) {
 	if scanner == nil {
 		return
@@ -587,7 +585,7 @@ func (scanner *usageScanner) parseGemini(document map[string]json.RawMessage) {
 		PromptTokenCount        *int            `json:"promptTokenCount"`
 		CandidatesTokenCount    *int            `json:"candidatesTokenCount"`
 		TotalTokenCount         *int            `json:"totalTokenCount"`
-		CachedContentTokenCount *int            `json:"cachedContentTokenCount"`
+		CachedContentTokenCount int             `json:"cachedContentTokenCount"`
 		ThoughtsTokenCount      int             `json:"thoughtsTokenCount"`
 		PromptTokensDetails     json.RawMessage `json:"promptTokensDetails"`
 		CandidatesTokensDetails json.RawMessage `json:"candidatesTokensDetails"`
@@ -598,11 +596,13 @@ func (scanner *usageScanner) parseGemini(document map[string]json.RawMessage) {
 	if payload.PromptTokenCount == nil || payload.CandidatesTokenCount == nil || payload.TotalTokenCount == nil {
 		return
 	}
+	// Gemini's ProtoJSON can omit a zero cachedContentTokenCount. Keep the
+	// zero explicit so the prompt still counts toward the cache hit rate.
 	scanner.usage = normalizeOpenAIStyleUsage(
 		*payload.PromptTokenCount,
 		*payload.CandidatesTokenCount+payload.ThoughtsTokenCount,
 		*payload.TotalTokenCount,
-		payload.CachedContentTokenCount,
+		&payload.CachedContentTokenCount,
 	)
 	scanner.usage.InputAudioTokens = geminiAudioTokens(payload.PromptTokensDetails, *payload.PromptTokenCount)
 	scanner.usage.OutputAudioTokens = geminiAudioTokens(payload.CandidatesTokensDetails, *payload.CandidatesTokenCount)

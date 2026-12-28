@@ -11,6 +11,36 @@ const rpc = {
 
 // ---- Types ----
 
+export interface ConnectionRequest {
+  client: "lody" | "t3_code" | "paseo";
+  action: "status" | "connect" | "undo";
+  mode: "acp" | "mcp";
+  roleId?: string;
+  workspace?: string;
+  project?: string;
+  provider?: "claude" | "codex";
+}
+
+export interface ConnectionStatus {
+  state:
+    | "ready"
+    | "connected"
+    | "conflict"
+    | "invalid"
+    | "missing"
+    | "missingCLI"
+    | "login"
+    | "workspace"
+    | "catalog"
+    | "project"
+    | "unsupported"
+    | "unavailable";
+  roleId?: string;
+  workspace?: string;
+  workspaces?: { id: string; name: string }[];
+  notice?: "restart" | "sync" | "disabled";
+}
+
 /** Action is what an item does to its place. */
 export type Action = "write" | "remove";
 
@@ -386,6 +416,8 @@ export interface DesktopToyPet {
   character: PetCharacter;
   /** Grab lets her be picked up and thrown with the mouse. */
   grab: boolean;
+  /** ClickThrough lets all mouse input reach the underlying window. */
+  click_through: boolean;
   /** Reply shows a bubble when a reply is written. */
   reply: boolean;
   /** Failover shows a bubble when a call switches route. */
@@ -508,18 +540,6 @@ export interface EditorStatus {
   entries: EditorEntry[];
 }
 
-/** Feed is the activity every toy window reads. */
-export interface Feed {
-  activity: unknown;
-  /** Today is the day's usage; nil before the first read. */
-  today: Today | null;
-  /**
-   * Sample is debug builds only: the toys play the sample conversations
-   * instead.
-   */
-  sample: boolean;
-}
-
 /** FileChanges is what a write or removal changes in one file. */
 export interface FileChanges {
   path: string;
@@ -536,48 +556,8 @@ export interface FileChanges {
   lines: DiffLine[];
 }
 
-export interface FrameDock {
-  x0: number;
-  x1: number;
-  y: number;
-}
-
-/** FrameWin is another app's window as a pet sees it. */
-export interface FrameWin {
-  id: number;
-  kind: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-/** Frames is what a pet sees on her screen, in her window's points. */
-export interface Frames {
-  wins: FrameWin[];
-  dock: FrameDock | null;
-  floor: number;
-  top: number;
-  full: boolean;
-  w: number;
-  h: number;
-}
-
 export interface HealthResponse {
   status: string;
-}
-
-/**
- * HitRect is a part of a toy window, in its own points, that hovers or
- * takes clicks.
- */
-export interface HitRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  /** Click takes clicks; otherwise only hover is reported. */
-  click?: boolean;
 }
 
 /** InferenceListen is which network interfaces the inference port answers. */
@@ -680,17 +660,6 @@ export type ObserverReadLevel = "metadata" | "shareable" | "raw";
 export interface Opened {
   session: string;
   sources: SourceView[];
-}
-
-/**
- * PendingPluginApproval is a change waiting for the user: the plugin, what
- * Core said it grants, and the change to send again once confirmed.
- */
-export interface PendingPluginApproval {
-  id: string;
-  key: string;
-  /** Approval is Core's description of what the change grants. */
-  approval: unknown;
 }
 
 /**
@@ -1044,13 +1013,6 @@ export interface Skipped {
   detail: string | null;
 }
 
-/** Snapshot is what a toy's page needs once it has loaded. */
-export interface Snapshot {
-  prefs: unknown;
-  feed: Feed;
-  frames: Frames | null;
-}
-
 /** SnippetFile is one file of a manual setup. */
 export interface SnippetFile {
   /** Path is where the file goes, from the home. */
@@ -1128,19 +1090,6 @@ export type TerminalClient = "claude" | "codex";
 /** ThemePreference is the theme the user chose. */
 export type ThemePreference = "system" | "light" | "dark";
 
-/** Today is the day's usage the pet shows and celebrates. */
-export interface Today {
-  tokens: number;
-  /**
-   * Hours are the tokens of each local hour, 0 to 23; empty when the
-   * summary had none.
-   */
-  hours: number[];
-  /** Model and Client used the most tokens; nil when unknown. */
-  model: string | null;
-  client: string | null;
-}
-
 /** Tool is an agent tool whose config files the import reads. */
 export type Tool = "claude" | "codex" | "pi";
 
@@ -1167,7 +1116,6 @@ export type TrayActionKind =
   | "copy_address"
   | "core"
   | "refresh"
-  | "raw_access"
   | "quit";
 
 /**
@@ -1991,10 +1939,7 @@ export const Privacy = {
   },
 } as const;
 
-/**
- * Raw is the operator's raw content: agent requests and grants, the unlock
- * and the raw password.
- */
+/** Raw exposes operator sealing and unlock commands to the desktop bridge. */
 export const Raw = {
   /**
    * AcknowledgeRawKey accepts a raw key replaced outside the desktop, such as
@@ -2007,32 +1952,12 @@ export const Raw = {
     return call("Raw.AcknowledgeRawKey", arg);
   },
   /**
-   * DecideRawAccess decides one agent request. An approval carries the proof
-   * the dialog collected, sent once; refusals the dialog recovers from come
-   * back as outcomes.
-   */
-  decideRawAccess(
-    grantID: string,
-    decision: string,
-    arg: ProofArg | null,
-  ): Promise<ProofOutcome> {
-    return call("Raw.DecideRawAccess", grantID, decision, arg);
-  },
-  /**
    * EnrollRawBiometric sets up Touch ID for raw content with the raw
    * password, for a password set before Touch ID was offered or after it was
    * turned off. Refusals come back as outcomes, so the dialog can ask again.
    */
   enrollRawBiometric(password: string): Promise<ProofOutcome> {
     return call("Raw.EnrollRawBiometric", password);
-  },
-  /**
-   * ListRawAccess lists agent requests awaiting the operator's decision, the
-   * timed grants still running, and whether an approval needs the raw
-   * password.
-   */
-  listRawAccess(): Promise<unknown> {
-    return call("Raw.ListRawAccess");
   },
   /**
    * LockRaw is the operator's own lock, which also revokes every agent
@@ -2055,10 +1980,6 @@ export const Raw = {
    */
   removeRawBiometric(): Promise<unknown> {
     return call("Raw.RemoveRawBiometric");
-  },
-  /** RevokeRawGrant ends a running lasting agent grant before it expires. */
-  revokeRawGrant(grantID: string): Promise<unknown> {
-    return call("Raw.RevokeRawGrant", grantID);
   },
   /**
    * SetRawPassword sets, changes, or resets the raw password. password is the
@@ -2165,17 +2086,6 @@ export const Tray = {
   trayAction(action: TrayAction): Promise<void> {
     return call("Tray.TrayAction", action);
   },
-  /** TrayPopoverHide closes the popover: Escape or a click beside the panel. */
-  trayPopoverHide(): Promise<void> {
-    return call("Tray.TrayPopoverHide");
-  },
-  /**
-   * TrayPopoverResize follows the popover's content height, height CSS
-   * pixels drawn at devicePixelRatio.
-   */
-  trayPopoverResize(height: number, devicePixelRatio: number): Promise<void> {
-    return call("Tray.TrayPopoverResize", height, devicePixelRatio);
-  },
   /**
    * TrayState returns what the popover renders, for the stored tray
    * preferences or tray, a draft the settings page previews.
@@ -2230,22 +2140,8 @@ export const TrajectoryInspector = {
 
 /** Toys are the desktop pet's commands. */
 export const Toys = {
-  /**
-   * ToysHit takes which parts of the calling toy window hover or take
-   * clicks; hold keeps all of it taking the mouse while something is pressed
-   * or dragged, and carry (hold if null) lets a dragged pet take her window
-   * to another screen.
-   */
-  toysHit(
-    rects: HitRect[],
-    hold: boolean,
-    carry: boolean | null,
-  ): Promise<void> {
-    return call("Toys.ToysHit", rects, hold, carry);
-  },
-  /** ToysSnapshot is what the calling toy window's page needs once loaded. */
-  toysSnapshot(): Promise<Snapshot> {
-    return call("Toys.ToysSnapshot");
+  importLegacyPetMemo(raw: string): Promise<boolean> {
+    return call("Toys.ImportLegacyPetMemo", raw);
   },
   /** UpdateDesktopToys saves the pet's preferences and applies them at once. */
   updateDesktopToys(input: DesktopToysPreferences): Promise<SettingsSnapshot> {
@@ -2256,12 +2152,12 @@ export const Toys = {
 /**
  * Plugins is the plugin page: list, rescan, settings, credentials, tests,
  * status, installs from source, the marketplace, and the plugins' part in
- * a session; and the confirmation window's change.
+ * a session.
  */
 export const Plugins = {
   /**
-   * OpenPluginApproval brings the confirmation window back, for a change
-   * still waiting; false when none waits.
+   * OpenPluginApproval lets the main window reopen native review.
+   * Returns false when no change is waiting.
    */
   openPluginApproval(): Promise<boolean> {
     return call("Plugins.OpenPluginApproval");
@@ -2278,26 +2174,6 @@ export const Plugins = {
     input: unknown,
   ): Promise<unknown> {
     return call("Plugins.PluginAction", action, key, name, input);
-  },
-  /**
-   * PluginApprovalDecide decides the change waiting for confirmation. Only
-   * the confirmation window may: what runs in the main window cannot confirm
-   * for the user. kept are the added capabilities the user left ticked; nil
-   * keeps them all.
-   */
-  pluginApprovalDecide(
-    id: string,
-    approve: boolean,
-    kept: string[] | null,
-  ): Promise<void> {
-    return call("Plugins.PluginApprovalDecide", id, approve, kept);
-  },
-  /**
-   * PluginApprovalPending is the change waiting in the confirmation window,
-   * for that window alone.
-   */
-  pluginApprovalPending(): Promise<PendingPluginApproval | null> {
-    return call("Plugins.PluginApprovalPending");
   },
   /**
    * SessionPlugins reads the plugins' part in a session, pauses or resumes a
@@ -2556,6 +2432,9 @@ export const AgentTools = {
   relayAction(action: unknown): Promise<unknown> {
     return call("AgentTools.RelayAction", action);
   },
+  relayClient(request: ConnectionRequest): Promise<ConnectionStatus> {
+    return call("AgentTools.RelayClient", request);
+  },
   relayDetail(turn: string): Promise<unknown> {
     return call("AgentTools.RelayDetail", turn);
   },
@@ -2758,8 +2637,6 @@ export const events = {
   providerImport: event<unknown>("provider-import"),
   /** TrayNavigate asks the main window to take the page the tray chose. */
   trayNavigate: event<{}>("tray:navigate"),
-  /** TrayState carries the tray popover's snapshot. */
-  trayState: event<unknown>("tray:state"),
   /** TrajectoryInspectorSelect hands an inspector window its selection. */
   trajectoryInspectorSelect: event<unknown>("trajectory-inspector:select"),
   /**
@@ -2788,25 +2665,9 @@ export const events = {
     "plugin-approval-finished",
   ),
   /**
-   * PluginApprovalChanged tells the plugin confirmation window that a
-   * newer change replaced the one it shows.
-   */
-  pluginApprovalChanged: event<{}>("plugin-approval-changed"),
-  /**
    * WindowResized tells a window's page that it was resized, maximized or
    * went into or out of full screen, so a custom title bar reads its
    * state again (getCurrentWindow().onResized).
    */
   windowResized: event<{}>("window:resized"),
-  /**
-   * The desktop pet's window hears its feed, preferences, the mouse over
-   * it, the other windows on its screen, the idle time and a move to
-   * another screen (internal/toys owns the payloads).
-   */
-  toysFeed: event<unknown>("toys:feed"),
-  toysPrefs: event<unknown>("toys:prefs"),
-  toysPointer: event<unknown>("toys:pointer"),
-  toysFrames: event<unknown>("toys:frames"),
-  toysIdle: event<unknown>("toys:idle"),
-  toysScreen: event<unknown>("toys:screen"),
 } as const;

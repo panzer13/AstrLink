@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"math"
 	"runtime"
 	"sync"
 	"time"
@@ -22,8 +21,7 @@ import (
 	"github.com/QuantumNous/astrlink/desktop/internal/widget"
 )
 
-// PopoverLabel is the tray popover's label (TRAY_POPOVER_LABEL in the
-// frontend).
+// PopoverLabel identifies the retained native tray panel.
 const PopoverLabel = "tray-popover"
 
 const (
@@ -93,11 +91,28 @@ const (
 
 func ifOlderThan(age time.Duration) planRefresh { return planRefresh{kind: planIfOlder, maxAge: age} }
 
+func (p planRefresh) strongest(other planRefresh) planRefresh {
+	if other.kind > p.kind || (p.kind == planIfOlder && other.kind == planIfOlder && other.maxAge < p.maxAge) {
+		return other
+	}
+	return p
+}
+
 // trayController keeps the tray icon, its popover and the usage digest
 // the popover shows.
 type trayController struct {
-	a   *App
-	now func() time.Time
+	a                 *App
+	now               func() time.Time
+	after             func(time.Duration, func())
+	view              func() core.View
+	preferences       func() prefs.Preferences
+	writeClipboard    func(string) error
+	rawAccess         raw.Grants
+	onMain            func(func())
+	enqueue           func(func())
+	frontmostOtherApp func() int
+	returnForeground  func(int) bool
+	usageAPI          control.API
 
 	mu       sync.Mutex
 	tray     *shell.Tray
@@ -106,13 +121,25 @@ type trayController struct {
 	menuKey  string
 	digest   *UsageDigest
 	digestAt time.Time
-	// subscriptionsAt is when the cached plans were read, zero for none.
-	subscriptionsAt  time.Time
-	lastClickRefresh time.Time
-	refreshing       bool
-	// popoverSize is the content size the page last asked for, in DIPs.
-	popoverWidth, popoverHeight float64
-	popoverHiddenAt             time.Time
+	// Keep successful reads separate from attempts so failures do not
+	// make old numbers look fresh or retry on every local tick.
+	subscriptionsAttemptAt  time.Time
+	subscriptionsAt         time.Time
+	lastClickRefresh        time.Time
+	refreshing              bool
+	retryPlans              planRefresh // strongest policy requested during this collection
+	sourceGeneration        uint64
+	coreGeneration          uint64
+	session                 *trayNativeSession
+	quotaPanel              *quotaPanelSession
+	presented               bool
+	presentation            uint64
+	acpTurns, acpConfigs    int
+	copyFeedback, copyError bool
+	copyGeneration          uint64
+	copyTail                <-chan struct{}
+	grants                  trayGrants
+	popoverHiddenAt         time.Time
 	// returnTo is the app the popover took the foreground from (macOS).
 	returnTo int
 	// handoff: a dismissal waits for that app to take the foreground.
@@ -126,15 +153,29 @@ type trayController struct {
 	// widgetPlans is the last plan read the widget can show, read at
 	// widgetReadAt (zero for none). It outlives the digest: a stopped
 	// gateway leaves the widget its last numbers, which it marks as old.
-	widgetPlans  []SubscriptionDigest
-	widgetReadAt time.Time
+	widgetPlans      []SubscriptionDigest
+	widgetReadAt     time.Time
+	widgetPublishSeq uint64
+
+	// Never take mu while publishing. Snapshot order is reserved under mu.
+	widgetPublishMu      sync.Mutex
+	lastWidgetPublishSeq uint64
 }
 
 func newTray(a *App) *trayController {
-	return &trayController{a: a, now: time.Now, popoverWidth: PopoverWidth, popoverHeight: popoverInitialHeight}
+	t := &trayController{
+		a: a, now: time.Now, preferences: a.prefs,
+		writeClipboard: a.h.WriteClipboard, rawAccess: raw.Grants{Raw: a.h.Raw()},
+		onMain: shell.OnMain, enqueue: shell.Enqueue,
+		frontmostOtherApp: darwin.FrontmostOtherApp, returnForeground: darwin.ReturnForeground,
+		usageAPI: control.API{Caller: a.h},
+		after:    func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+	}
+	t.view = t.coreView
+	return t
 }
 
-func (t *trayController) view() core.View {
+func (t *trayController) coreView() core.View {
 	if manager := t.a.h.CoreManager(); manager != nil {
 		view, _ := manager.View()
 		return view
@@ -143,7 +184,7 @@ func (t *trayController) view() core.View {
 }
 
 func (t *trayController) currentModel() TrayModel {
-	values := t.a.prefs()
+	values := t.preferences()
 	t.mu.Lock()
 	digest := t.digest
 	t.mu.Unlock()
@@ -204,7 +245,7 @@ func (t *trayController) unavailable() {
 // controls for the current phase, the panel and the window actions. Its
 // key changes whenever anything it shows does.
 func (t *trayController) menu(model TrayModel) ([]shell.MenuItem, string) {
-	values := t.a.prefs()
+	values := t.preferences()
 	locale := values.Locale
 	phase := t.view().Phase
 	item := func(key string, click func()) shell.MenuItem { return shell.Action(prefs.T(locale, key), click) }
@@ -221,7 +262,7 @@ func (t *trayController) menu(model TrayModel) ([]shell.MenuItem, string) {
 		}
 	}
 	items = append(items, shell.Separator(),
-		item("host.tray.panel", func() { time.AfterFunc(menuRelease, t.open) }),
+		item("host.tray.panel", func() { t.after(menuRelease, t.reopen) }),
 		item("host.tray.show", t.a.ShowMain),
 		item("host.tray.settings", func() { t.navigate("settings") }),
 		item("host.tray.quit", shell.Quit))
@@ -235,6 +276,12 @@ func (t *trayController) menu(model TrayModel) ([]shell.MenuItem, string) {
 // refresh derives the icon again, shows it when it changed, and hands an
 // open popover a fresh snapshot.
 func (t *trayController) refresh() {
+	t.refreshChrome()
+	t.refreshGrants(false)
+	t.pushNative()
+}
+
+func (t *trayController) refreshChrome() {
 	model := t.currentModel()
 	var menu []shell.MenuItem
 	var menuKey string
@@ -245,34 +292,54 @@ func (t *trayController) refresh() {
 	tray := t.tray
 	changed := t.model == nil || !t.model.equal(model)
 	menuChanged := linuxMenu && menuKey != t.menuKey
-	copied := t.now().Before(t.copiedUntil)
 	t.model = &model
 	t.menuKey = menuKey
-	popover := t.popover
 	plans, readAt := t.widgetPlans, t.widgetReadAt
+	t.widgetPublishSeq++
+	seq := t.widgetPublishSeq
 	t.mu.Unlock()
+	t.pushQuotaPanel()
 	if !readAt.IsZero() {
-		values := t.a.prefs()
-		t.widgetFeed().Publish(widget.NewSnapshot(widgetPlans(plans), readAt, values.Locale, values.QuotaDisplayMode))
+		values := t.preferences()
+		t.publishWidget(seq, widget.NewSnapshot(widgetPlans(plans), readAt, values.Locale, values.QuotaDisplayMode))
 	}
 	if tray != nil && (changed || menuChanged) {
-		t.render(tray, model, menu, copied)
-	}
-	if popover != nil && !popover.IsDestroyed() {
-		_ = host.TrayState.Emit(popover, t.snapshot(nil))
+		t.render(tray, model, menu)
 	}
 }
 
-func (t *trayController) render(tray *shell.Tray, model TrayModel, menu []shell.MenuItem, copied bool) {
+func (t *trayController) publishWidget(seq uint64, snapshot widget.Snapshot) {
+	t.widgetPublishMu.Lock()
+	defer t.widgetPublishMu.Unlock()
+	if seq <= t.lastWidgetPublishSeq {
+		return
+	}
+	t.widgetFeed().Publish(snapshot)
+	t.lastWidgetPublishSeq = seq
+}
+
+func (t *trayController) render(tray *shell.Tray, model TrayModel, menu []shell.MenuItem) {
 	png, template := iconFor(model.Icon)
 	tray.SetIcon(png, template)
 	tray.SetTooltip(model.Tooltip)
-	// An empty title clears the previous choice's text.
-	if mac && !copied {
-		tray.SetTitle(deref(model.Title))
+	if mac {
+		t.mu.Lock()
+		if !t.now().Before(t.copiedUntil) {
+			t.restoreTitleLocked()
+		}
+		t.mu.Unlock()
 	}
 	if menu != nil {
 		tray.SetMenu(menu)
+	}
+}
+
+// SetTitle posts asynchronously. Queue every title under mu so a delayed
+// render or an expired flash cannot overwrite a newer copy.
+func (t *trayController) restoreTitleLocked() {
+	t.copiedUntil = time.Time{}
+	if t.tray != nil && t.model != nil {
+		t.tray.SetTitle(deref(t.model.Title))
 	}
 }
 
@@ -286,7 +353,7 @@ func deref(s *string) string {
 // snapshot is what the popover renders, for the stored tray preferences
 // or a draft of them.
 func (t *trayController) snapshot(draft *prefs.TrayPreferences) TrayStateSnapshot {
-	values := t.a.prefs()
+	values := t.preferences()
 	tray := values.Tray
 	if draft != nil {
 		tray = *draft
@@ -380,82 +447,23 @@ func (t *trayController) open() {
 		t.present()
 	case ShowBuild:
 		w := t.buildPopover(tray)
-		t.mu.Lock()
-		t.popover = w
-		t.mu.Unlock()
 		t.a.reclaim.Built(PopoverLabel)
 		if w == nil {
 			t.a.ShowMain()
 			return
 		}
-		w.OnReadyToShow(t.present)
+		t.present()
 	case ShowPending:
 	}
 }
 
 // reopen opens the popover a click asked for while it was released.
-func (t *trayController) reopen() { t.open() }
+func (t *trayController) reopen() { t.enqueue(t.open) }
 
-func (t *trayController) buildPopover(tray *shell.Tray) *shell.Surface {
-	t.mu.Lock()
-	width, height := t.popoverWidth, t.popoverHeight
-	t.mu.Unlock()
-	w := shell.NewWindow(PopoverLabel, shell.WindowOptions{
-		Tray: tray, Panel: true, Transparent: true, Gap: popoverGap, Width: int(math.Ceil(width)), Height: int(math.Ceil(height)),
-		Preload: t.a.h.PreloadScript(PopoverLabel),
-	})
-	w.OnClosing(func() {
-		if !w.IsVisible() {
-			t.hidden()
-			return
-		}
-		t.closing()
-	})
-	w.OnClosed(func() {
-		t.mu.Lock()
-		if t.popover == w {
-			t.popover = nil
-		}
-		t.mu.Unlock()
-		t.a.windowClosed(PopoverLabel)
-	})
-	return w
-}
-
-// present shows the existing popover, seeds it with the current state and
-// asks for fresh numbers.
-func (t *trayController) present() {
-	w := t.popoverWindow()
-	if w == nil {
-		return
-	}
-	var returnTo int
-	shell.OnMain(func() {
-		// Read before showing: showing activates AstrLink.
-		returnTo = darwin.FrontmostOtherApp()
-	})
-	w.Show()
-	t.mu.Lock()
-	t.returnTo, t.handoff = returnTo, false
-	t.mu.Unlock()
-	_ = host.TrayState.Emit(w, t.snapshot(nil))
-	t.requestRefresh(false, ifOlderThan(planRefreshVisible))
-}
-
-// hide hides the popover and starts its release countdown.
 func (t *trayController) hide() {
-	w := t.popoverWindow()
-	if w == nil || !w.IsVisible() {
-		return
+	if w := t.popoverWindow(); w != nil && w.IsVisible() {
+		w.Hide()
 	}
-	w.Hide()
-	t.hidden()
-}
-func (t *trayController) hidden() {
-	t.a.reclaim.Hidden(PopoverLabel)
-	t.mu.Lock()
-	t.popoverHiddenAt, t.handoff = t.now(), false
-	t.mu.Unlock()
 }
 
 // dismiss closes the popover at the operator's request: Escape, its close
@@ -469,31 +477,37 @@ func (t *trayController) dismiss() {
 		return
 	}
 	t.mu.Lock()
-	if t.handoff {
+	if !t.presented || t.handoff {
 		t.mu.Unlock()
 		return
 	}
+	w, generation := t.popover, t.presentation
 	returnTo := t.returnTo
 	t.returnTo = 0
 	t.mu.Unlock()
 	handed := false
 	if returnTo > 0 {
-		shell.OnMain(func() { handed = darwin.ReturnForeground(returnTo) })
+		t.onMain(func() { handed = t.returnForeground(returnTo) })
 	}
 	if !handed {
-		t.hide()
+		w.Hide()
 		return
 	}
 	t.mu.Lock()
 	t.handoff = true
 	t.mu.Unlock()
-	time.AfterFunc(popoverHandoffTimeout, func() {
-		t.mu.Lock()
-		pending := t.handoff
-		t.mu.Unlock()
-		if pending {
-			t.hide()
-		}
+	t.after(popoverHandoffTimeout, func() {
+		t.enqueue(func() {
+			t.mu.Lock()
+			pending := t.popover == w && t.presentation == generation && t.handoff && t.presented
+			if pending {
+				t.handoff = false
+			}
+			t.mu.Unlock()
+			if pending {
+				w.Hide()
+			}
+		})
 	})
 }
 
@@ -511,31 +525,6 @@ func (t *trayController) closing() {
 	t.dismiss()
 }
 
-// resize follows the content height the popover reports, height CSS
-// pixels drawn at devicePixelRatio.
-func (t *trayController) resize(height, devicePixelRatio float64) error {
-	if math.IsNaN(height) || math.IsInf(height, 0) {
-		return errors.New("popover height must be finite")
-	}
-	height = math.Ceil(math.Min(math.Max(height, popoverMinHeight), popoverMaxHeight))
-	w := t.popoverWindow()
-	scale := devicePixelRatio
-	if w != nil {
-		if s := displayOf(w).ScaleFactor; positive(s) {
-			scale = s
-		}
-	}
-	width, height := popoverSize(height, devicePixelRatio, scale)
-	t.mu.Lock()
-	t.popoverWidth, t.popoverHeight = width, height
-	t.mu.Unlock()
-	if w != nil {
-		// A flyout placed again keeps to its icon and the work area.
-		w.SetContentSize(int(math.Ceil(width)), int(math.Ceil(height)))
-	}
-	return nil
-}
-
 // ---- Actions ----
 
 // perform runs an action the popover asks for.
@@ -545,9 +534,6 @@ func (t *trayController) perform(action TrayAction) error {
 		t.hide()
 		t.a.ShowMain()
 	case TrayNavigate:
-		if err := checkNavigation(action.Page); err != nil {
-			return err
-		}
 		t.hide()
 		t.navigate(action.Page)
 	case TrayCopyAddress:
@@ -557,6 +543,7 @@ func (t *trayController) perform(action TrayAction) error {
 	case TrayRefresh:
 		// An explicit refresh means now, plans included.
 		t.requestRefresh(true, planRefresh{kind: planForce})
+		t.refreshGrants(true)
 	case TrayRawAccess:
 		t.hide()
 		t.a.openApproval(true)
@@ -609,48 +596,91 @@ func (t *trayController) runCore(op CoreOp) {
 }
 
 func (t *trayController) copyAddress() error {
-	view := t.view()
-	locale := t.a.locale()
-	if view.InferenceURL == nil {
-		return errors.New(prefs.T(locale, "host.sidecar.notReady"))
-	}
-	if err := t.a.h.WriteClipboard(*view.InferenceURL); err != nil {
-		return err
-	}
-	// The status item is the one place still seen once the popover
-	// closes. Other platforms stay silent rather than raise a
-	// notification.
-	if !mac {
-		return nil
-	}
+	run := t.prepareCopy()
+	return run()
+}
+
+// Reserve the click in worker order before starting a clipboard operation.
+func (t *trayController) prepareCopy() func() error {
 	t.mu.Lock()
-	tray := t.tray
-	t.copiedUntil = t.now().Add(copiedFlash)
+	// Goroutines can start out of order. Chain writes by reservation so
+	// slow clipboard I/O never blocks the shell worker or overtakes a click.
+	previous, done := t.copyTail, make(chan struct{})
+	t.copyTail = done
+	t.copyGeneration++
+	generation, presentation := t.copyGeneration, t.presentation
 	t.mu.Unlock()
-	if tray == nil {
+	view := t.view()
+	locale := t.preferences().Locale
+	return func() error {
+		if previous != nil {
+			<-previous
+		}
+		var err error
+		if view.InferenceURL == nil {
+			err = errors.New(prefs.T(locale, "host.sidecar.notReady"))
+		} else {
+			err = t.writeClipboard(*view.InferenceURL)
+		}
+		close(done)
+		t.mu.Lock()
+		if generation != t.copyGeneration {
+			t.mu.Unlock()
+			return err
+		}
+		if presentation == t.presentation && t.presented {
+			t.copyFeedback, t.copyError = err == nil, err != nil
+		}
+		if mac && t.tray != nil {
+			if err == nil {
+				t.copiedUntil = t.now().Add(copiedFlash)
+				t.tray.SetTitle(prefs.T(locale, "host.tray.copied"))
+			} else if !t.copiedUntil.IsZero() {
+				t.restoreTitleLocked()
+			}
+		}
+		until := t.copiedUntil
+		t.mu.Unlock()
+		t.pushNative()
+		if err != nil {
+			return err
+		}
+		t.after(copiedFlash, func() {
+			t.mu.Lock()
+			clear := generation == t.copyGeneration && presentation == t.presentation && t.copyFeedback
+			if clear {
+				t.copyFeedback = false
+			}
+			if mac && generation == t.copyGeneration && !until.IsZero() && t.copiedUntil.Equal(until) {
+				t.restoreTitleLocked()
+			}
+			t.mu.Unlock()
+			if clear {
+				t.pushNative()
+			}
+		})
 		return nil
 	}
-	tray.SetTitle(prefs.T(locale, "host.tray.copied"))
-	time.AfterFunc(copiedFlash, func() {
-		t.mu.Lock()
-		var title string
-		if t.model != nil {
-			title = deref(t.model.Title)
-		}
-		t.mu.Unlock()
-		tray.SetTitle(title)
-	})
-	return nil
 }
 
 // ---- The usage digest ----
 
 func (t *trayController) recordsChanged() {
-	// Today's figures count the records; plans are unaffected.
-	t.requestRefresh(true, planRefresh{kind: planReuse})
+	// Invalidate any read of the old records. Its defer will start a
+	// replacement once the slot is free, even after a recent tray click.
+	t.mu.Lock()
+	t.sourceGeneration++
+	busy := t.refreshing
+	t.mu.Unlock()
+	if !busy {
+		t.requestRefresh(false, planRefresh{kind: planReuse})
+	}
 }
 
 func (t *trayController) preferencesChanged() {
+	t.mu.Lock()
+	t.sourceGeneration++
+	t.mu.Unlock()
 	t.refresh()
 	t.requestRefresh(true, planRefresh{kind: planReuse})
 }
@@ -658,17 +688,34 @@ func (t *trayController) preferencesChanged() {
 // requestRefresh schedules a usage refresh. A click is debounced; a state
 // change is not.
 func (t *trayController) requestRefresh(immediate bool, plans planRefresh) {
-	if !immediate {
-		t.mu.Lock()
+	// A local-only refresh after a records change must neither consume
+	// nor be suppressed by the debounce for clicks that refresh plans.
+	t.mu.Lock()
+	if plans.kind == planForce {
+		t.subscriptionsAttemptAt = time.Time{}
+	}
+	if !immediate && plans.kind != planReuse {
 		now := t.now()
 		if !t.lastClickRefresh.IsZero() && now.Sub(t.lastClickRefresh) < clickRefreshDebounce {
 			t.mu.Unlock()
 			return
 		}
 		t.lastClickRefresh = now
-		t.mu.Unlock()
 	}
-	go t.refreshUsage(context.Background(), plans)
+	busy := t.mergeRefreshLocked(plans)
+	t.mu.Unlock()
+	if !busy {
+		go t.refreshUsage(shell.Context(), plans)
+	}
+}
+
+// Coalesce requests arriving during collection. If the digest is invalidated,
+// its replacement must honor both the original and any stronger policy.
+func (t *trayController) mergeRefreshLocked(plans planRefresh) bool {
+	if t.refreshing {
+		t.retryPlans = t.retryPlans.strongest(plans)
+	}
+	return t.refreshing
 }
 
 // tickPlan is what a scheduler tick does: false skips it, otherwise the
@@ -680,14 +727,14 @@ func (t *trayController) tickPlan(visible bool, menubar prefs.TrayMenubarText) (
 	t.mu.Lock()
 	now := t.now()
 	localDue := t.digestAt.IsZero() || now.Sub(t.digestAt) >= localRefreshHidden
-	plansDue := t.subscriptionsAt.IsZero() || now.Sub(t.subscriptionsAt) >= planRefreshBackground
+	plansDue := t.subscriptionsAttemptAt.IsZero() || now.Sub(t.subscriptionsAttemptAt) >= planRefreshBackground
 	t.mu.Unlock()
 	if !localDue {
 		return planRefresh{}, false
 	}
-	// The menu bar title and a placed desktop widget show plan figures,
+	// The menu bar, floating panel and placed widget show plan figures,
 	// so they get a background cadence, and nothing faster.
-	if (menubar == prefs.MenubarSubscription || t.widgetFeed().Placed()) && plansDue {
+	if (menubar == prefs.MenubarSubscription || t.widgetFeed().Placed() || t.quotaPanelOpen()) && plansDue {
 		return ifOlderThan(planRefreshBackground), true
 	}
 	return planRefresh{kind: planReuse}, true
@@ -702,43 +749,88 @@ func (t *trayController) schedule(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if plans, ok := t.tickPlan(t.popoverVisible(), t.a.prefs().Tray.MenubarText); ok {
+		if plans, ok := t.tickPlan(t.popoverVisible(), t.preferences().Tray.MenubarText); ok {
 			t.refreshUsage(ctx, plans)
 		}
 	}
 }
 
+func (t *trayController) readyGeneration(start uint64) bool {
+	cur := t.view()
+	return cur.Phase == core.PhaseReady && (start == 0 || cur.Generation == 0 || cur.Generation == start)
+}
+
 // refreshUsage collects the digest while the gateway is ready and shows
 // it. One runs at a time.
 func (t *trayController) refreshUsage(ctx context.Context, plans planRefresh) {
-	if t.view().Phase != core.PhaseReady {
+	startView := t.view()
+	if startView.Phase != core.PhaseReady {
 		return
 	}
-	usage := collectedUsage(t.a.prefs().Tray, t.widgetFeed().Placed())
+	startCoreGen := startView.Generation
 	t.mu.Lock()
-	if t.refreshing {
+	if t.mergeRefreshLocked(plans) {
 		t.mu.Unlock()
 		return
 	}
 	t.refreshing = true
+	t.retryPlans = plans
+	generation, coreGen := t.sourceGeneration, t.coreGeneration
 	var previous []SubscriptionDigest
 	previousAt := t.subscriptionsAt
 	if t.digest != nil {
 		previous = t.digest.Subscriptions
 	}
 	t.mu.Unlock()
+	usage := collectedUsage(t.preferences().Tray, t.widgetFeed().Placed() || t.quotaPanelOpen())
+	// Local reads can outlive the panel that requested the plans.
+	beginSubscriptions := func() bool {
+		popoverVisible := t.popoverVisible()
+		tray := t.preferences().Tray
+		activeConsumer := (popoverVisible && tray.Usage.SubscriptionWindows) ||
+			tray.MenubarText == prefs.MenubarSubscription ||
+			t.widgetFeed().Placed()
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if generation != t.sourceGeneration || !t.readyGeneration(startCoreGen) {
+			return false
+		}
+		demand := activeConsumer || t.quotaPanel.open() || (plans.kind == planForce && tray.Usage.SubscriptionWindows)
+		usage.SubscriptionWindows = demand
+		if !demand {
+			return false
+		}
+		now := t.now()
+		if plans.kind == planIfOlder && !t.subscriptionsAttemptAt.IsZero() && now.Sub(t.subscriptionsAttemptAt) < plans.maxAge {
+			return false
+		}
+		t.subscriptionsAttemptAt = now
+		return true
+	}
 	// Whatever happens below, the next refresh must be allowed to run.
 	defer func() {
 		t.mu.Lock()
 		t.refreshing = false
+		retryPlans := t.retryPlans
+		// Opening the panel may have joined a collection with an equally
+		// strong policy but no consumer when usage was selected.
+		missedPlans := !usage.SubscriptionWindows && t.quotaPanel.open()
+		retry := generation != t.sourceGeneration || retryPlans != plans || missedPlans
 		t.mu.Unlock()
+		t.pushNative()
+		t.pushQuotaPanel()
+		if retry && ctx.Err() == nil && t.view().Phase == core.PhaseReady {
+			t.requestRefresh(true, retryPlans)
+		}
 	}()
 
+	t.pushNative()
+	t.pushQuotaPanel()
 	var digest *UsageDigest
 	var subscriptionsAt time.Time
 	if usage.NeedsAnything() {
 		collectCtx, cancel := context.WithTimeout(ctx, digestTimeout)
-		collected, at := collectDigest(collectCtx, &control.API{Caller: t.a.h}, usage, previous, previousAt, plans, t.now())
+		collected, at := collectDigest(collectCtx, &t.usageAPI, usage, previous, previousAt, plans, t.now(), beginSubscriptions)
 		timedOut := errors.Is(collectCtx.Err(), context.DeadlineExceeded)
 		cancel()
 		if timedOut {
@@ -750,15 +842,49 @@ func (t *trayController) refreshUsage(ctx context.Context, plans planRefresh) {
 		}
 		digest, subscriptionsAt = &collected, at
 	}
+	if !t.readyGeneration(startCoreGen) {
+		return
+	}
+	if stored, plansStored := t.storeDigest(generation, coreGen, startCoreGen, digest, previousAt, subscriptionsAt); stored {
+		t.refresh()
+	} else if plansStored {
+		t.refreshChrome()
+		t.pushNative()
+		t.pushQuotaPanel()
+	}
+}
+
+// Core, records and preferences can change while collection waits for upstream.
+// Presentation-only preference changes do not invalidate valid subscription
+// results from the same Core process.
+func (t *trayController) storeDigest(generation, coreGen, startCoreGen uint64, digest *UsageDigest, previousAt, subscriptionsAt time.Time) (stored, plansStored bool) {
 	t.mu.Lock()
-	if digest != nil {
+	defer t.mu.Unlock()
+	if t.coreGeneration != coreGen || !t.readyGeneration(startCoreGen) {
+		return false, false
+	}
+	now := t.now()
+	if digest != nil && (t.sourceGeneration == generation || digest.subscriptionServices != nil) {
 		if plans, ok := widgetRead(*digest, previousAt, subscriptionsAt); ok {
-			t.widgetPlans, t.widgetReadAt = plans, t.now()
+			t.widgetPlans, t.widgetReadAt = plans, now
+			t.subscriptionsAt = subscriptionsAt
+			plansStored = true
+			if t.sourceGeneration != generation {
+				if t.digest != nil {
+					updated := *t.digest
+					updated.Subscriptions = plans
+					t.digest = &updated
+				} else {
+					t.digest = &UsageDigest{Subscriptions: plans}
+				}
+			}
 		}
 	}
-	t.digest, t.digestAt, t.subscriptionsAt = digest, t.now(), subscriptionsAt
-	t.mu.Unlock()
-	t.refresh()
+	if t.sourceGeneration != generation {
+		return false, plansStored
+	}
+	t.digest, t.digestAt, t.subscriptionsAt = digest, now, subscriptionsAt
+	return true, plansStored
 }
 
 // widgetRead is the plans a refresh just read for the desktop widget: a
@@ -794,7 +920,7 @@ func widgetPlans(plans []SubscriptionDigest) []widget.Plan {
 // collectDigest reads only what the enabled cards need. Local numbers are
 // always read; plan windows follow plans against the cached ones.
 func collectDigest(ctx context.Context, api *control.API, usage prefs.TrayUsagePreferences,
-	previous []SubscriptionDigest, previousAt time.Time, plans planRefresh, now time.Time) (UsageDigest, time.Time) {
+	previous []SubscriptionDigest, previousAt time.Time, plans planRefresh, now time.Time, beginSubscriptions func() bool) (UsageDigest, time.Time) {
 	digest := newDigest()
 	windows := localWindowsAt(now, localTimeZone())
 	summaries := control.Usage{API: api}
@@ -871,32 +997,20 @@ func collectDigest(ctx context.Context, api *control.API, usage prefs.TrayUsageP
 		}
 	}
 
-	var subscriptionsAt time.Time
-	if usage.SubscriptionWindows {
-		// Only a non-empty result counts as cached: an empty one usually
-		// means the lookups failed, as right after start-up, before
-		// upstream auth settles.
-		cached := len(previous) > 0 && !previousAt.IsZero()
-		reuse := false
-		switch plans.kind {
-		case planReuse:
-			reuse = cached
-		case planIfOlder:
-			reuse = cached && now.Sub(previousAt) < plans.maxAge
-		}
-		switch {
-		case reuse:
-			digest.Subscriptions, subscriptionsAt = previous, previousAt
-		case plans.kind == planReuse:
-		default:
-			subscriptions, listed := collectSubscriptions(ctx, control.Services{API: api}, plans.kind == planForce)
-			digest.Subscriptions, digest.subscriptionServices = subscriptions, listed
-			if len(subscriptions) > 0 {
-				subscriptionsAt = now
-			}
-		}
+	// A skipped lookup keeps the cache, including when the last consumer
+	// disappeared during a local read. Only successful reads advance its age.
+	digest.Subscriptions = previous
+	if !usage.SubscriptionWindows || plans.kind == planReuse ||
+		(plans.kind == planIfOlder && len(previous) > 0 && !previousAt.IsZero() && now.Sub(previousAt) < plans.maxAge) ||
+		!beginSubscriptions() {
+		return digest, previousAt
 	}
-	return digest, subscriptionsAt
+	subscriptions, listed := collectSubscriptions(ctx, control.Services{API: api}, plans.kind == planForce)
+	digest.Subscriptions, digest.subscriptionServices = subscriptions, listed
+	if len(subscriptions) > 0 || listed != nil && *listed == 0 {
+		return digest, now
+	}
+	return digest, previousAt
 }
 
 // collectSubscriptions reads the plans of the plan-backed services side by
@@ -938,6 +1052,22 @@ func collectSubscriptions(ctx context.Context, services control.Services, fresh 
 
 // ---- Core ----
 
+func (t *trayController) clearCoreLocked() {
+	t.resetCoreLocked(0)
+}
+
+func (t *trayController) resetCoreLocked(generation uint64) {
+	t.coreGeneration++
+	if t.a != nil {
+		t.a.rawApprovalCoreReset(generation)
+	}
+	t.sourceGeneration++
+	t.acpTurns, t.acpConfigs = 0, 0
+	t.clearGrantsLocked()
+	t.digest, t.digestAt, t.subscriptionsAt = nil, time.Time{}, time.Time{}
+	t.subscriptionsAttemptAt = time.Time{}
+}
+
 // watchCore follows Core's view until ctx ends: it opens the approval
 // window for a new raw access request, checks the raw key pin, warms and
 // clears the digest, and shows the state in the tray.
@@ -950,15 +1080,13 @@ func (t *trayController) watchCore(ctx context.Context) {
 	for {
 		view, changed := manager.View()
 		step := watcher.observe(view)
-		if step.openApproval {
-			// Without focus, so no keystroke meant for another window
-			// approves anything; a notification in case the operator
-			// looks away.
-			t.a.presentRawApproval(ctx, shell.CanShowInactive())
+		if step.clear {
+			// Invalidate old grants and queued closes before any UI dispatch.
+			t.mu.Lock()
+			t.resetCoreLocked(watcher.generation)
+			t.mu.Unlock()
 		}
-		if step.floating != nil {
-			t.a.setApprovalFloating(*step.floating)
-		}
+		t.a.updateRawApprovals(ctx, watcher.pendingRaws, watcher.generation, step)
 		if step.checkKey {
 			// A key replaced while the app was closed, or through another
 			// client of this Core, shows only against the pin.
@@ -967,13 +1095,6 @@ func (t *trayController) watchCore(ctx context.Context) {
 		if step.warm {
 			// Warm the panel once so the first open is not blank.
 			t.requestRefresh(true, ifOlderThan(planRefreshVisible))
-		}
-		if step.clear {
-			// Numbers from a gateway that is gone would be stale on
-			// return.
-			t.mu.Lock()
-			t.digest, t.digestAt, t.subscriptionsAt = nil, time.Time{}, time.Time{}
-			t.mu.Unlock()
 		}
 		t.refresh()
 		select {
@@ -984,8 +1105,28 @@ func (t *trayController) watchCore(ctx context.Context) {
 	}
 }
 
+func (a *App) updateRawApprovals(ctx context.Context, pending uint32, coreGen uint64, step coreStep) {
+	a.badges.setRaw(int(pending))
+	if step.openApproval {
+		// Without focus, so no keystroke meant for another window
+		// approves anything; a notification in case the operator
+		// looks away.
+		a.presentRawApprovalFor(ctx, shell.CanShowInactive(), coreGen)
+	}
+	if step.warm && pending == 0 {
+		shell.CloseNotification(control.PluginApprovalLabel)
+	}
+	if pending == 0 && (step.warm || step.floating != nil) {
+		a.rawNotice.dismiss()
+	}
+	if step.floating != nil {
+		a.setApprovalFloating(*step.floating)
+	}
+}
+
 // coreWatcher turns Core views into what the tray does about them.
 type coreWatcher struct {
+	generation  uint64
 	wasReady    bool
 	keyEvent    *core.RawKeyEvent
 	pendingRaws uint32
@@ -1004,15 +1145,25 @@ type coreStep struct {
 func (c *coreWatcher) observe(view core.View) coreStep {
 	var step coreStep
 	ready := view.Phase == core.PhaseReady
+	restarted := ready && c.wasReady && view.Generation != 0 && c.generation != 0 && view.Generation != c.generation
+	if restarted {
+		c.pendingRaws = 0
+	}
+	if ready {
+		c.generation = view.Generation
+	} else {
+		c.generation = 0
+		view.PendingRawAccess = 0
+	}
 	step.openApproval = view.PendingRawAccess > c.pendingRaws
-	if waiting := view.PendingRawAccess > 0; waiting != (c.pendingRaws > 0) {
+	if waiting := view.PendingRawAccess > 0; restarted || waiting != (c.pendingRaws > 0) {
 		step.floating = &waiting
 	}
 	c.pendingRaws = view.PendingRawAccess
-	step.checkKey = ready && (!c.wasReady || !sameKeyEvent(view.RawKeyEvent, c.keyEvent))
+	step.warm = ready && (!c.wasReady || restarted)
+	step.clear = restarted || !ready && c.wasReady
+	step.checkKey = step.warm || ready && !sameKeyEvent(view.RawKeyEvent, c.keyEvent)
 	c.keyEvent = view.RawKeyEvent
-	step.warm = ready && !c.wasReady
-	step.clear = !ready && c.wasReady
 	c.wasReady = ready
 	return step
 }

@@ -1,4 +1,5 @@
 Unicode true
+AllowSkipFiles off
 ManifestDPIAware true
 SetCompressor /SOLID lzma
 Name "AstrLink"
@@ -21,8 +22,8 @@ OutFile "${PAYLOAD}\astrlink-setup-${VERSION}-amd64.exe"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
-!include "windows.nsh"
 !include "..\build\staging\payload.nsh"
+!include "windows.nsh"
 
 Function .onInit
   SetShellVarContext current
@@ -45,9 +46,26 @@ Section "-AstrLinkPrerequisites"
 SectionEnd
 
 Section
+  ClearErrors
   SetOutPath "$INSTDIR"
+  ${If} ${Errors}
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
+  ; Prerequisites and legacy removal can take long enough for a relaunch.
+  Call AstrLinkStopProcesses
+  ClearErrors
+  Call AstrLinkCheckManagedDirs
   File /r /x "astrlink-setup-*.exe" "${PAYLOAD}\*"
+  ${If} ${Errors}
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ${If} ${Errors}
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
   WriteRegStr HKCU "${APP_KEY}" "DisplayName" "AstrLink"
   WriteRegStr HKCU "${APP_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${APP_KEY}" "DisplayIcon" "$INSTDIR\AstrLink.exe"
@@ -69,10 +87,33 @@ Section "Uninstall"
   SetShellVarContext current
   ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
   ${If} $0 != "$INSTDIR"
+    SetErrorLevel 1603
     Abort
   ${EndIf}
   !insertmacro customUnInstall
   ExecWait '"$INSTDIR\AstrLink.exe" --nsgo-unregister-toast'
+  ; The toast helper just ran the image we checked in customUnInstall.
+  ; Check its delete access again before removing any of the payload.
+  Call un.AstrLinkCheckManagedDirs
+  Push "$INSTDIR\AstrLink.exe"
+  Call un.AstrLinkWaitForFile
+  Pop $0
+  ${If} $0 != 1
+    MessageBox MB_OK|MB_ICONSTOP "AstrLink.exe is still in use. Close any programs using it and retry uninstalling." /SD IDOK
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
+  ClearErrors
+  Call un.AstrLinkCheckManagedDirs
+  !insertmacro AstrLinkRemoveFiles
+  ${If} ${Errors}
+  ${OrIf} ${FileExists} "$INSTDIR\AstrLink.exe"
+    MessageBox MB_OK|MB_ICONSTOP "Unable to remove AstrLink files. Close any programs using them and retry uninstalling." /SD IDOK
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
+  !insertmacro AstrLinkRemoveEmptyDirs
+  Call un.AstrLinkRemoveLoginEntry
   Delete "$SMPROGRAMS\AstrLink.lnk"
   Delete "$DESKTOP\AstrLink.lnk"
   ReadRegStr $0 HKCU "${PROTOCOL}\shell\open\command" ""
@@ -80,7 +121,6 @@ Section "Uninstall"
     DeleteRegKey HKCU "${PROTOCOL}"
   ${EndIf}
   DeleteRegKey HKCU "${APP_KEY}"
-  !insertmacro AstrLinkRemoveFiles
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

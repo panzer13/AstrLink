@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
@@ -22,6 +23,8 @@ import (
 // There is one NSGo application per process. The pointer is only published
 // after its immutable service handles have been captured on the graph.
 var current atomic.Pointer[App]
+
+const shutdownTimeout = 12 * time.Second
 
 type App struct {
 	Dispatcher
@@ -36,13 +39,17 @@ type App struct {
 	callbacks        callbacks
 	started, stopped chan struct{}
 	shutdown         sync.Once
+	shutdownTimeout  time.Duration
 	observers        sync.WaitGroup
 	stop             func()
 	relaunch         *exec.Cmd
 
 	// Graph only.
-	windows map[string]*Surface
-	nextID  uint64
+	windows         map[string]*Surface
+	nextID          uint64
+	badgeCount      int
+	setBadge        func(*core.Scope, int)
+	shutdownNotices map[string]bool
 }
 
 func Current() *App { return current.Load() }
@@ -57,20 +64,23 @@ func Context() context.Context {
 func New(scope *core.Scope, p buildinfo.Profile, assets fs.FS, router bridge.Router) *App {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{
-		Dispatcher: Dispatcher{ctx: ctx, post: scope.Post},
-		scope:      scope,
-		profile:    p,
-		assets:     assets,
-		router:     router,
-		secrets:    scope.Secrets(),
-		login:      desktop.LaunchedAtLogin(scope),
-		locale:     scope.Env().Locale(),
-		language:   scope.Env().Language(),
-		cancel:     cancel,
-		callbacks:  callbacks{wake: make(chan struct{}, 1)},
-		started:    make(chan struct{}),
-		stopped:    make(chan struct{}),
-		windows:    make(map[string]*Surface),
+		Dispatcher:      Dispatcher{ctx: ctx, post: scope.Post},
+		scope:           scope,
+		profile:         p,
+		assets:          assets,
+		router:          router,
+		secrets:         scope.Secrets(),
+		login:           desktop.LaunchedAtLogin(scope),
+		locale:          scope.Env().Locale(),
+		language:        scope.Env().Language(),
+		cancel:          cancel,
+		callbacks:       callbacks{wake: make(chan struct{}, 1)},
+		started:         make(chan struct{}),
+		stopped:         make(chan struct{}),
+		shutdownTimeout: shutdownTimeout,
+		windows:         make(map[string]*Surface),
+		setBadge:        (*core.Scope).SetBadge,
+		shutdownNotices: make(map[string]bool),
 	}
 	desktop.SetShutdownMode(scope, desktop.ShutdownOnExplicit)
 	desktop.OnQuitRequest(scope, func(q *desktop.QuitRequest) {
@@ -118,16 +128,35 @@ func (a *App) WatchTermination(signals <-chan os.Signal) {
 
 func (a *App) beginShutdown() {
 	a.shutdown.Do(func() {
+		// Dispatcher.Post drops work after cancellation. Retract outstanding
+		// approval notices here while the graph is still available.
+		for id := range a.shutdownNotices {
+			a.scope.CloseNotification(id)
+		}
+		clear(a.shutdownNotices)
 		a.cancel()
 		for _, w := range a.windows {
 			w.detachForClose()
 		}
+		// One deadline covers startup, the host stop hook and all observers.
+		// Only the waiter releases quit and Finish, even if cleanup finishes
+		// after the deadline.
+		cleaned := make(chan struct{})
+		deadline := time.After(a.shutdownTimeout)
 		go func() {
 			<-a.started
 			if a.stop != nil {
 				a.stop()
 			}
 			a.observers.Wait()
+			close(cleaned)
+		}()
+		go func() {
+			select {
+			case <-cleaned:
+			case <-deadline:
+				log.Printf("astrlink: desktop shutdown timed out after %s waiting for startup, host cleanup or observers; continuing quit", a.shutdownTimeout)
+			}
 			close(a.stopped)
 		}()
 	})
@@ -198,6 +227,14 @@ func (a *App) OnLaunch(reopen func(), second func([]string), link func(string), 
 	a.scope.OnNotificationPress(func(id string) { a.callbacks.add(func() { notification(id) }) })
 }
 
+func (a *App) OnNotificationAction(fn func(NotificationActionEvent)) {
+	a.scope.OnNotificationAction(func(response core.NotificationResponse) {
+		a.callbacks.add(func() {
+			fn(NotificationActionEvent{NotificationID: response.NotificationID, ActionID: response.ActionID})
+		})
+	})
+}
+
 func OpenedAtLogin() bool { return Current().login }
 
 func SetDockVisible(on bool) { a := Current(); a.Post(func() { desktop.SetDockVisible(a.scope, on) }) }
@@ -251,4 +288,15 @@ func Region() string {
 		return a.locale
 	}
 	return ""
+}
+
+// Enqueue runs fn on the application's ordered callback worker so timers and
+// background hooks serialize with tray clicks and window lifecycle callbacks.
+func Enqueue(fn func()) {
+	if fn == nil {
+		return
+	}
+	if a := Current(); a != nil {
+		a.callbacks.add(fn)
+	}
 }

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ACPRelayPanel, type ACPRelayView } from "./ACPRelayPanel";
+import { paseoSnippet } from "./acp-relay-model";
 import type {
   ConfigChange,
   RelayCandidate,
@@ -23,9 +24,11 @@ const bridge = vi.hoisted(() => ({
   getRelayEditors: vi.fn(),
   applyRelayEditor: vi.fn(),
   getRelayLauncher: vi.fn(),
+  relayClient: vi.fn(),
   getAgentDebugStatus: vi.fn(),
   installAgentDebug: vi.fn(),
   pickRelayExecutable: vi.fn(),
+  pickTerminalDirectory: vi.fn(),
 }));
 vi.mock("./bridge", () => bridge);
 
@@ -164,8 +167,8 @@ const button = (text: string) => buttonIn(document, text);
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const detail = () =>
   container.querySelector<HTMLElement>('[data-slot="acp-turn-detail"]')!;
-async function openTab(label: string) {
-  const tab = [...container.querySelectorAll('[role="tab"]')].find((el) =>
+async function openTab(label: string, scope: ParentNode = container) {
+  const tab = [...scope.querySelectorAll('[role="tab"]')].find((el) =>
     el.textContent?.startsWith(label),
   )!;
   await act(async () => {
@@ -189,6 +192,9 @@ beforeEach(async () => {
   bridge.getRelayEditors.mockResolvedValue(editors);
   bridge.getAgentDebugStatus.mockResolvedValue(tools);
   bridge.getRelayLauncher.mockResolvedValue(launcher);
+  bridge.relayClient.mockReset().mockResolvedValue({ state: "ready" });
+  localStorage.removeItem("astrlink:acp-project:default:codex");
+  localStorage.removeItem("astrlink:acp-project:default:claude");
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -215,6 +221,8 @@ it("waits for Core, then shares a detected agent with its switch", async () => {
   await render(true);
   expect(container.textContent).toContain("downloads its connector");
   expect(container.textContent).toContain("Share an agent");
+  expect(container.textContent).toContain("Lody, T3 Code or Paseo");
+  expect(container.textContent).not.toMatch(/Zed|JetBrains/);
   expect(container.textContent).toContain("acpl ask Claude Code");
   await act(async () =>
     container
@@ -229,6 +237,17 @@ it("waits for Core, then shares a detected agent with its switch", async () => {
   expect(container.textContent).toContain("Claude Code is getting ready");
 });
 
+async function openEditorSettings() {
+  await openClientPreset("Other clients");
+  const summary = [...dialog()!.querySelectorAll("summary")].find(
+    (item) => item.textContent === "Manage editor settings",
+  );
+  await act(async () => summary!.click());
+  expect(dialog()!.textContent).toContain("Not connected");
+  await act(async () => buttonIn(dialog()!, "Connect").click());
+  await settleClosedLayer();
+}
+
 it("previews the Zed settings change and writes it on request", async () => {
   bridge.applyRelayEditor.mockResolvedValue({
     path: zedPath,
@@ -240,8 +259,7 @@ it("previews the Zed settings change and writes it on request", async () => {
     changed: true,
   });
   await render(true);
-  expect(container.textContent).toContain("Not connected");
-  await act(async () => button("Connect").click());
+  await openEditorSettings();
   expect(bridge.applyRelayEditor).toHaveBeenCalledExactlyOnceWith(
     "zed",
     ["team-review"],
@@ -277,7 +295,7 @@ it("leaves an unchecked agent out of the editor preview", async () => {
     changed: false,
   });
   await render(true);
-  await act(async () => button("Connect").click());
+  await openEditorSettings();
   await act(async () =>
     dialog()!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click(),
   );
@@ -388,7 +406,7 @@ it("lets each caller choose its own target and copies the selected dev example",
   await render(true);
   const [codex, pi] = [
     ...container.querySelectorAll<HTMLButtonElement>(
-      '[data-slot="acp-callers"] button[aria-expanded]',
+      '[data-slot="acp-callers"] section:last-child button[aria-expanded]',
     ),
   ];
   await act(async () => {
@@ -439,7 +457,7 @@ it("allows delegating to a sole shared agent including the caller itself", async
   await render(true);
   const [codex, pi] = [
     ...container.querySelectorAll<HTMLButtonElement>(
-      '[data-slot="acp-callers"] button[aria-expanded]',
+      '[data-slot="acp-callers"] section:last-child button[aria-expanded]',
     ),
   ];
   await act(async () => {
@@ -545,13 +563,677 @@ it("keeps Codex examples on manual approval when configured and explains how Cod
   expect(confirm.querySelector('[role="checkbox"]')).toBeNull();
 });
 
+function quickButton(label: string) {
+  return container.querySelector<HTMLButtonElement>(
+    '[data-slot="acp-callers"] button[aria-label="' + label + '"]',
+  )!;
+}
+
+it("shows undetected apps as a neutral status in both modes and checks again on refresh", async () => {
+  bridge.getRelayStatus.mockResolvedValue(relay({ roles: [reviewRole] }));
+  bridge.relayClient.mockResolvedValue({ state: "missing" });
+  await render(true, "setup");
+  function checkRows() {
+    for (const name of ["Lody", "T3 Code", "Paseo"]) {
+      const row = quickButton("Set up " + name).closest("li")!;
+      expect(row.textContent).toContain("Not detected");
+      expect(row.textContent).not.toMatch(
+        /This computer|Connect on selection|Retry/,
+      );
+      expect(
+        row.querySelector('[role="alert"], [role="status"], [role="combobox"]'),
+      ).toBeNull();
+      expect(row.querySelectorAll("button")).toHaveLength(1);
+    }
+  }
+  checkRows();
+  await act(async () => quickButton("Chat with a role").click());
+  checkRows();
+  bridge.relayClient.mockResolvedValue({ state: "ready" });
+  await act(async () => quickButton("Refresh app connections").click());
+  expect(quickButton("Connect T3 Code")).toBeTruthy();
+  expect(
+    bridge.relayClient.mock.calls.every(([r]) => r.action === "status"),
+  ).toBe(true);
+});
+
+it("distinguishes Lody without its CLI from a failed workspace check", async () => {
+  bridge.relayClient.mockImplementation(async (request) => ({
+    state: request.client === "lody" ? "missingCLI" : "missing",
+  }));
+  await render(true, "setup");
+  const row = () => quickButton("Set up Lody").closest("li")!;
+  expect(row().textContent).toContain("Quick setup requires the Lody CLI");
+  expect(row().textContent).not.toContain("Retry");
+  expect(row().querySelector('[role="alert"], [role="status"]')).toBeNull();
+  bridge.relayClient.mockImplementation(async (request) => ({
+    state: request.client === "lody" ? "login" : "missing",
+  }));
+  await act(async () => quickButton("Refresh app connections").click());
+  expect(row().textContent).toContain("Could not load workspaces");
+  expect(row().textContent).toContain("Retry");
+});
+
+it("connects only the selected role in the chosen Lody workspace and undoes it without a wizard", async () => {
+  bridge.getRelayStatus.mockResolvedValue(
+    relay({ roles: [reviewRole, writerRole] }),
+  );
+  const workspaces = [
+    { id: "one", name: "Personal" },
+    { id: "two", name: "Team" },
+  ];
+  bridge.relayClient.mockImplementation(async (request) =>
+    request.client === "lody"
+      ? {
+          workspace: request.workspace || "one",
+          workspaces,
+          ...(request.action === "connect"
+            ? { state: "connected", roleId: request.roleId }
+            : { state: "ready" }),
+        }
+      : { state: "ready" },
+  );
+  await render(true, "setup");
+  expect(
+    bridge.relayClient.mock.calls.every(([r]) => r.action === "status"),
+  ).toBe(true);
+  await chooseOption(quickButton("Choose workspace"), "Team");
+  await chooseOption(quickButton("Allow access to"), "Technical writer");
+  await act(async () => quickButton("Connect Lody").click());
+  expect(bridge.relayClient).toHaveBeenLastCalledWith({
+    client: "lody",
+    action: "connect",
+    mode: "mcp",
+    workspace: "two",
+    roleId: writerRole.id,
+  });
+  expect(dialog()).toBeNull();
+  expect(container.textContent).toContain(
+    "New chats can now call “Technical writer”",
+  );
+  expect(
+    container.querySelector('[data-slot="acp-callers"]')!.textContent,
+  ).not.toContain(writerRole.instructions);
+  await chooseOption(quickButton("Allow access to"), "Regression review");
+  await act(async () => quickButton("Undo Lody").click());
+  expect(bridge.relayClient).toHaveBeenLastCalledWith({
+    client: "lody",
+    action: "undo",
+    mode: "mcp",
+    workspace: "two",
+    roleId: writerRole.id,
+  });
+  expect(quickButton("Connect Lody")).toBeTruthy();
+  expect(bridge.getRelayLauncher).not.toHaveBeenCalled();
+});
+
+it("installs a T3 Code role group for tools and offers only eligible single roles for direct chat", async () => {
+  bridge.getRelayStatus.mockResolvedValue(
+    relay({ roles: [groupRole, reviewRole, writerRole] }),
+  );
+  bridge.relayClient.mockImplementation(async (r) =>
+    r.mode === "acp" && r.client === "lody"
+      ? { state: "unsupported" }
+      : { state: "ready" },
+  );
+  await render(true, "setup");
+  await act(async () => quickButton("Connect T3 Code").click());
+  expect(bridge.relayClient).toHaveBeenLastCalledWith({
+    action: "connect",
+    mode: "mcp",
+    client: "t3_code",
+    roleId: groupRole.id,
+  });
+  await act(async () => quickButton("Chat with a role").click());
+  expect(quickButton("Connect Lody")).toBeNull();
+  expect(container.textContent).toContain("Lody cannot add");
+  const choices = await chooseOption(quickButton("Chat with"), reviewRole.name);
+  expect(choices).toEqual([reviewRole.name, writerRole.name]);
+  await act(async () => quickButton("Connect T3 Code").click());
+  expect(bridge.relayClient).toHaveBeenLastCalledWith({
+    action: "connect",
+    mode: "acp",
+    client: "t3_code",
+    roleId: reviewRole.id,
+  });
+  await act(async () => quickButton("Connect Paseo").click());
+  expect(bridge.relayClient).toHaveBeenLastCalledWith({
+    action: "connect",
+    mode: "acp",
+    client: "paseo",
+    roleId: reviewRole.id,
+  });
+});
+
+it.each([
+  ["codex", "Codex"],
+  ["claude", "Claude Code"],
+])(
+  "connects Paseo in a picked %s project and preserves cancellation",
+  async (provider, label) => {
+    bridge.getRelayStatus.mockResolvedValue(relay({ roles: [reviewRole] }));
+    const project = "/work/Project A";
+    bridge.relayClient.mockImplementation(async (r) =>
+      r.client !== "paseo"
+        ? { state: "ready" }
+        : r.project
+          ? { state: "connected", roleId: reviewRole.id }
+          : { state: "project" },
+    );
+    bridge.pickTerminalDirectory
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(project);
+    await render(true, "setup");
+    if (provider === "claude")
+      await chooseOption(quickButton("Which AI do you use in Paseo?"), label);
+    const select = () =>
+      act(async () => quickButton("Select project Paseo").click());
+    await select();
+    expect(
+      bridge.relayClient.mock.calls.every(([r]) => r.action === "status"),
+    ).toBe(true);
+    await select();
+    expect(bridge.relayClient).toHaveBeenCalledWith({
+      client: "paseo",
+      action: "connect",
+      mode: "mcp",
+      roleId: reviewRole.id,
+      provider,
+      project,
+    });
+    expect(container.textContent).toContain("Project A");
+    expect(container.textContent).toContain("Try this in a new Paseo chat");
+    expect(container.textContent).toContain(
+      provider === "codex" ? "trusted project" : "approve the tool",
+    );
+    expect(quickButton("Undo Paseo")).toBeTruthy();
+  },
+);
+
+it("recovers from connection failures and keeps an externally modified entry intact", async () => {
+  bridge.getRelayStatus.mockResolvedValue(relay({ roles: [reviewRole] }));
+  await render(true, "setup");
+  const row = quickButton("Connect T3 Code").closest("li")!;
+  bridge.relayClient.mockRejectedValueOnce(new Error("private data"));
+  await act(async () => quickButton("Connect T3 Code").click());
+  expect(row.textContent).toContain("Could not confirm");
+  expect(row.textContent).not.toContain("private data");
+  bridge.relayClient.mockResolvedValueOnce({ state: "conflict" });
+  await act(async () => buttonIn(row, "Retry").click());
+  expect(row.textContent).toContain("No settings were overwritten");
+  expect(quickButton("Undo T3 Code")).toBeNull();
+  expect(quickButton("Connect T3 Code")).toBeNull();
+});
+
+it("allows removing a role connection after the role becomes unavailable", async () => {
+  bridge.getRelayStatus.mockResolvedValue(relay({ roles: [] }));
+  bridge.relayClient.mockResolvedValue({ state: "connected", roleId: "gone" });
+  await render(true, "setup");
+  await act(async () => quickButton("Undo T3 Code").click());
+  expect(bridge.relayClient).toHaveBeenLastCalledWith({
+    client: "t3_code",
+    action: "undo",
+    mode: "mcp",
+    roleId: "gone",
+  });
+});
+
+async function openClientPreset(name: string) {
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('[aria-label="Set up ' + name + '"]')!
+      .click(),
+  );
+  return dialog()!;
+}
+
+function guideField(name: string) {
+  return dialog()!.querySelector<HTMLButtonElement>(
+    'button[aria-label="' + name + '"]',
+  )!;
+}
+
+async function guideAction(label = "Next") {
+  await act(async () => buttonIn(dialog()!, label).click());
+}
+
+async function switchClient(name: string) {
+  await chooseOption(guideField("App"), name);
+}
+
+async function openMCP(name: string) {
+  const scope = await openClientPreset(name);
+  await act(async () => guideField("Let my AI ask a role for help").click());
+  return scope;
+}
+
+it.each([
+  ["Lody", "Launch command"],
+  ["T3 Code", "Argument 4"],
+  ["Paseo", "~/.paseo/config.json"],
+])(
+  "starts with a use case before showing any %s fields",
+  async (name, field) => {
+    await render(true);
+    const callers = container.querySelector('[data-slot="acp-callers"]')!;
+    expect(callers.textContent).not.toMatch(/Zed|JetBrains|IntelliJ/);
+    const rows = [...callers.querySelectorAll("section:first-child li")];
+    expect(rows.map((row) => row.querySelector("p")?.textContent)).toEqual([
+      "Lody",
+      "T3 Code",
+      "Paseo",
+      "Other clients",
+    ]);
+    expect(
+      rows.every((row) => row.querySelector('[aria-label^="Set up "]')),
+    ).toBe(true);
+    const scope = await openClientPreset(name);
+    expect(guideField("App").textContent).toContain(name);
+    expect(scope.textContent).not.toMatch(/MCP|stdio|--instance/);
+    expect(bridge.getRelayLauncher).not.toHaveBeenCalled();
+    expect(scope.querySelector('[aria-current="step"]')?.textContent).toContain(
+      "Choose",
+    );
+    expect(
+      guideField("Chat directly with a role or agent").getAttribute(
+        "aria-checked",
+      ),
+    ).toBe("true");
+    await guideAction();
+    expect(scope.textContent).toContain(field);
+    expect(bridge.applyRelayEditor).not.toHaveBeenCalled();
+    await guideAction("Added, try it");
+    expect(scope.textContent).toContain("Team reviewer · AstrLink");
+    expect(scope.textContent).toContain("Connected");
+    expect(scope.textContent).not.toContain("list_roles");
+    await guideAction("Done");
+    await settleClosedLayer();
+    expect(dialog()).toBeNull();
+  },
+);
+
+it.each([
+  ["Lody", "Add server"],
+  ["T3 Code", "~/.t3/userdata/settings.json"],
+  ["Paseo", ".mcp.json"],
+  ["Other clients", "mcpServers"],
+])(
+  "guides MCP setup in %s without touching client files",
+  async (name, text) => {
+    bridge.getRelayStatus.mockResolvedValue(relay({ roles: [reviewRole] }));
+    await render(true, "setup");
+    const scope = await openMCP(name);
+    expect(guideField("App").textContent).toContain(name);
+    expect(scope.textContent).toContain("Automatic approvals");
+    expect(scope.textContent).not.toContain(launcher.path);
+    await guideAction();
+    expect(scope.textContent).toContain(text);
+    expect(scope.textContent).toContain(launcher.path);
+    expect(scope.textContent).not.toContain("--role");
+    expect(bridge.applyRelayEditor).not.toHaveBeenCalled();
+    expect(bridge.changeRelay).not.toHaveBeenCalled();
+    await guideAction("Added, try it");
+    expect(scope.textContent).toContain("list_roles");
+    expect(scope.textContent).toContain("run_role");
+    expect(scope.textContent).toContain("wait_task");
+    await switchClient(name === "Lody" ? "T3 Code" : "Lody");
+    expect(scope.querySelector('[aria-current="step"]')?.textContent).toContain(
+      "Add to app",
+    );
+    expect(scope.textContent).toContain(launcher.path);
+  },
+);
+
+it("links missing roles to the role editor instead of preparing unusable settings", async () => {
+  await render(true);
+  const scope = await openMCP("Lody");
+  expect(scope.textContent).toContain("No roles are available");
+  expect(buttonIn(scope, "Next").disabled).toBe(true);
+  expect(bridge.getRelayLauncher).not.toHaveBeenCalled();
+  await guideAction("Set up roles");
+  await settleClosedLayer();
+  expect(dialog()).toBeNull();
+  expect(roleEditor()).toBeTruthy();
+});
+
+it("can retry launcher preparation without losing the chosen target", async () => {
+  bridge.getRelayLauncher.mockRejectedValueOnce(
+    new Error("Cannot write launcher"),
+  );
+  await render(true);
+  const scope = await openClientPreset("Lody");
+  await guideAction();
+  expect(scope.textContent).toContain("Cannot write launcher");
+  expect(buttonIn(scope, "Added, try it").disabled).toBe(true);
+  await guideAction("Retry");
+  expect(scope.textContent).toContain("stdio team-review");
+  expect(bridge.getRelayLauncher).toHaveBeenCalledTimes(2);
+});
+
+it("copies setup requests for the right app and keeps the selected Paseo agent when going back", async () => {
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  bridge.getRelayStatus.mockResolvedValue(relay({ roles: [reviewRole] }));
+  try {
+    await render(true, "setup");
+    const scope = await openMCP("T3 Code");
+    await chooseOption(guideField("Allow access to"), reviewRole.name);
+    await guideAction();
+    await guideAction("Copy setup request");
+    const t3 = copy.mock.calls.at(-1)![0];
+    expect(t3).toContain("T3 Code");
+    expect(
+      JSON.parse(t3.slice(t3.indexOf("{"))).mcpServers["acp-link"].args,
+    ).toEqual(["--instance", "default", "mcp", "--role", "review"]);
+    await switchClient("Paseo");
+    await guideAction("Copy setup request");
+    expect(copy.mock.calls.at(-1)![0]).toContain(".mcp.json");
+    await guideAction("Codex");
+    await guideAction("Copy setup request");
+    const codex = copy.mock.calls.at(-1)![0];
+    expect(codex).toContain(".codex/config.toml");
+    expect(codex).toContain("[mcp_servers.acp-link]");
+    expect(codex).toContain(
+      'args = ["--instance","default","mcp","--role","review"]',
+    );
+    expect(codex).not.toContain(".mcp.json");
+    await guideAction("Added, try it");
+    expect(scope.textContent).toContain("Paseo · Codex");
+    await act(async () => guideField("Copy test message").click());
+    expect(copy.mock.calls.at(-1)![0]).toContain("list_roles");
+    await guideAction("Back");
+    expect(scope.textContent).toContain(".codex/config.toml");
+    await guideAction("Back");
+    await act(async () =>
+      guideField("Chat directly with a role or agent").click(),
+    );
+    await guideAction();
+    await guideAction("Copy setup request");
+    const direct = copy.mock.calls.at(-1)![0];
+    expect(direct).toContain("~/.paseo/config.json");
+    expect(direct).toContain("paseo reload");
+    expect(direct).not.toContain("mcpServers");
+    expect(copy.mock.calls.flat().join(" ")).not.toContain(
+      reviewRole.instructions,
+    );
+  } finally {
+    copy.mockRestore();
+  }
+});
+
+it("copies scoped MCP presets for role groups with literal paths and arguments", async () => {
+  const path = "/Users/Dev User/.astrlink/astrlink-acp";
+  const directory = "/work/Project A";
+  bridge.getRelayLauncher.mockResolvedValue({ path, instance: "dev" });
+  bridge.getRelayStatus.mockResolvedValue(
+    relay({
+      agents: [{ ...reviewer, projects: [directory] }],
+      roles: [
+        reviewRole,
+        writerRole,
+        groupRole,
+        { ...reviewRole, id: "hidden", available: false },
+        { ...reviewRole, id: "off", enabled: false },
+      ],
+    }),
+  );
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  try {
+    await render(true, "setup");
+    const scope = await openMCP("T3 Code");
+    const options = await chooseOption(
+      guideField("Allow access to"),
+      "Release panel",
+    );
+    expect(options).toHaveLength(4);
+    const input = scope.querySelector<HTMLInputElement>("input[aria-label]")!;
+    const cwd = async (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        )!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    await cwd("relative");
+    expect(scope.textContent).toContain("Enter an absolute path");
+    expect(
+      scope.querySelector('[data-slot="code-block-copy-button"]'),
+    ).toBeNull();
+    expect(buttonIn(scope, "Next").disabled).toBe(true);
+    bridge.pickTerminalDirectory.mockResolvedValueOnce(directory);
+    await guideAction("Browse");
+    expect(bridge.pickTerminalDirectory).toHaveBeenCalledWith(null);
+    expect(input.value).toBe(directory);
+    await guideAction();
+    const copied = async (selector: string) => {
+      await act(async () =>
+        scope.querySelector<HTMLButtonElement>(selector)!.click(),
+      );
+      return copy.mock.calls.at(-1)![0];
+    };
+    const args = [
+      "--instance",
+      "dev",
+      "mcp",
+      "--role",
+      "parallel",
+      "--cwd",
+      directory,
+    ];
+    for (const host of ["T3 Code", "Paseo", "Other clients"]) {
+      if (host !== "T3 Code") await switchClient(host);
+      const json = JSON.parse(
+        await copied('[data-slot="code-block-copy-button"]'),
+      );
+      expect(json).toEqual({
+        mcpServers: {
+          "acp-link-dev": {
+            command: path,
+            args,
+            ...(host === "Paseo" ? { type: "stdio" } : {}),
+          },
+        },
+      });
+    }
+    await switchClient("Lody");
+    expect(await copied('[data-field="command"] button')).toBe(path);
+    for (const [index, arg] of args.entries()) {
+      expect(await copied(`[data-field="arg-${index}"] button`)).toBe(arg);
+    }
+    expect(scope.textContent).not.toContain(reviewRole.instructions);
+    await guideAction("Added, try it");
+    expect(scope.textContent).toContain("Release panel");
+    expect(scope.textContent).toContain("acp-link-dev");
+    expect(scope.textContent).toContain("wait_task");
+    await guideAction("View tasks and approvals");
+    await settleClosedLayer();
+    expect(dialog()).toBeNull();
+    expect(
+      container.querySelector('[role="tab"][aria-selected="true"]')
+        ?.textContent,
+    ).toContain("Tasks");
+    expect(bridge.changeRelay).not.toHaveBeenCalled();
+  } finally {
+    copy.mockRestore();
+  }
+});
+
 it("lists stdio commands for other ACP clients", async () => {
   await render(true);
-  await act(async () => button("Show commands").click());
+  await openClientPreset("Other clients");
+  await guideAction();
   expect(bridge.getRelayLauncher).toHaveBeenCalledOnce();
+  expect(guideField("App").textContent).toContain("Other clients");
   expect(dialog()!.textContent).toContain(
     "/Users/me/.astrlink/acp/astrlink-acp --instance default stdio team-review",
   );
+  expect(dialog()!.textContent).toContain("agent_servers");
+});
+
+it("copies the selected agent in each client's format without changing client files", async () => {
+  const path = "/Users/Dev User's Mac/.astrlink/bin/astrlink-acp";
+  bridge.getRelayLauncher.mockResolvedValue({ path, instance: "dev" });
+  bridge.getRelayStatus.mockResolvedValue(
+    relay({
+      agents: [
+        reviewer,
+        { ...reviewer, id: "team_code", name: 'Code "review"' },
+        { ...reviewer, id: "restricted", projects: ["/work"] },
+        { ...reviewer, id: "not-ready", available: false },
+        { ...reviewer, id: "disabled", enabled: false },
+      ],
+    }),
+  );
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  try {
+    await render(true);
+    await openClientPreset("Lody");
+    const scope = dialog()!;
+    const options = await chooseOption(guideField("Chat with"), "Code");
+    expect(options).toHaveLength(2);
+    await guideAction();
+    const clickCopy = async (selector: string) => {
+      await act(async () =>
+        scope.querySelector<HTMLButtonElement>(selector)!.click(),
+      );
+      return copy.mock.calls.at(-1)![0];
+    };
+    expect(await clickCopy('[data-field="launch"] button')).toBe(
+      "'/Users/Dev User'\\''s Mac/.astrlink/bin/astrlink-acp' --instance dev stdio team_code",
+    );
+    await switchClient("T3 Code");
+    expect(await clickCopy('[data-field="command"] button')).toBe(path);
+    const args = ["--instance", "dev", "stdio", "team_code"];
+    for (const [index, arg] of args.entries()) {
+      expect(await clickCopy(`[data-field="arg-${index}"] button`)).toBe(arg);
+    }
+    await switchClient("Paseo");
+    expect(
+      JSON.parse(await clickCopy('[data-slot="code-block-copy-button"]')),
+    ).toEqual({
+      agents: {
+        providers: {
+          "dev-astrlink-team-u-code": {
+            extends: "acp",
+            label: 'Code "review" · AstrLink Dev',
+            command: [path, ...args],
+          },
+        },
+      },
+    });
+    expect(scope.textContent).toContain("paseo reload");
+    await switchClient("Other clients");
+    expect(scope.textContent).not.toContain("team-review");
+    expect(scope.textContent).toContain("team_code");
+    expect(scope.textContent).not.toMatch(
+      /restricted|not-ready|disabled|PRIVATE_KEY|\/bin\/team/,
+    );
+    expect(bridge.applyRelayEditor).not.toHaveBeenCalled();
+    expect(bridge.changeRelay).not.toHaveBeenCalled();
+  } finally {
+    copy.mockRestore();
+  }
+});
+
+it("copies a single role without confusing a same-ID agent or exposing instructions", async () => {
+  const selected = {
+    ...reviewRole,
+    id: reviewer.id,
+    approval: "auto" as const,
+  };
+  bridge.getRelayStatus.mockResolvedValue(
+    relay({
+      agents: [reviewer, { ...reviewer, id: "scoped", projects: ["/work"] }],
+      roles: [
+        selected,
+        { ...reviewRole, id: "off", enabled: false },
+        { ...reviewRole, id: "offline", available: false },
+        { ...reviewRole, id: "project", executor: "scoped" },
+        { ...reviewRole, id: "team", members: ["a", "b"] },
+      ],
+    }),
+  );
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  try {
+    await render(true, "setup");
+    await openClientPreset("Lody");
+    const scope = dialog()!;
+    const targets = await chooseOption(
+      guideField("Chat with"),
+      "Role · Regression review",
+    );
+    expect(targets).toEqual([
+      "Role · Regression review · Team reviewer",
+      "Team reviewer · team-review",
+    ]);
+    expect(scope.textContent).toContain("Review tool requests in Lody");
+    await guideAction();
+    const args = ["--instance", "default", "stdio", "--role", selected.id];
+    const copied = async (selector: string) => {
+      await act(async () =>
+        scope.querySelector<HTMLButtonElement>(selector)!.click(),
+      );
+      return copy.mock.calls.at(-1)![0];
+    };
+    expect(await copied('[data-field="launch"] button')).toBe(
+      [launcher.path, ...args].join(" "),
+    );
+    await switchClient("T3 Code");
+    for (const [index, arg] of args.entries()) {
+      expect(await copied(`[data-field="arg-${index}"] button`)).toBe(arg);
+    }
+    await switchClient("Paseo");
+    const json = await copied('[data-slot="code-block-copy-button"]');
+    expect(JSON.parse(json).agents.providers).toEqual({
+      "astrlink-role-team--review": {
+        extends: "acp",
+        label: "Role · Regression review · AstrLink",
+        command: [launcher.path, ...args],
+      },
+    });
+    expect(copy.mock.calls.flat().join(" ")).not.toContain(
+      selected.instructions,
+    );
+    await switchClient("Other clients");
+    expect(scope.textContent).toContain("stdio --role team-review");
+    await switchClient("Lody");
+    expect(scope.textContent).toContain("stdio --role team-review");
+    await guideAction("Back");
+    await chooseOption(guideField("Chat with"), "Team reviewer");
+    await guideAction();
+    expect(scope.textContent).toContain("stdio team-review");
+    expect(scope.textContent).not.toContain("--role");
+    expect(bridge.applyRelayEditor).not.toHaveBeenCalled();
+    expect(bridge.changeRelay).not.toHaveBeenCalled();
+  } finally {
+    copy.mockRestore();
+  }
+});
+
+it("keeps distinct Paseo provider IDs across separators and instances", () => {
+  const ids = new Set<string>();
+  for (const instance of ["dev", "default"]) {
+    for (const id of ["team_code", "team-code", "team-u-code", "team__code"]) {
+      const { agents } = JSON.parse(
+        paseoSnippet({ ...launcher, instance }, { ...reviewer, id }),
+      );
+      const [name] = Object.keys(agents.providers);
+      expect(name).toMatch(/^[a-z][a-z0-9-]*$/);
+      expect(agents.providers[name].command.at(-1)).toBe(id);
+      ids.add(name);
+    }
+  }
+  expect(ids.size).toBe(8);
+});
+
+it("explains why project-scoped agents cannot be shared over stdio", async () => {
+  bridge.getRelayStatus.mockResolvedValue(
+    relay({ agents: [{ ...reviewer, projects: ["/work"] }] }),
+  );
+  await render(true);
+  await openClientPreset("Other clients");
+  expect(dialog()!.textContent).toContain("Project-restricted agents");
+  expect(dialog()!.textContent).not.toContain(launcher.path);
 });
 
 it("starts in setup before the first call and links the empty activity view back to setup", async () => {
@@ -1759,8 +2441,12 @@ function roleSelect(label: string) {
 }
 
 async function selectRoleOption(label: string, name: string) {
+  return chooseOption(roleSelect(label)!, name);
+}
+
+async function chooseOption(trigger: HTMLButtonElement, name: string) {
   await act(async () => {
-    roleSelect(label)!.dispatchEvent(
+    trigger.dispatchEvent(
       new PointerEvent("pointerdown", {
         bubbles: true,
         button: 0,

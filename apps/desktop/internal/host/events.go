@@ -21,8 +21,6 @@ var (
 	ProviderImport = newEvent[any]("provider-import")
 	// TrayNavigate asks the main window to take the page the tray chose.
 	TrayNavigate = newEvent[struct{}]("tray:navigate")
-	// TrayState carries the tray popover's snapshot.
-	TrayState = newEvent[any]("tray:state")
 	// TrajectoryInspectorSelect hands an inspector window its selection.
 	TrajectoryInspectorSelect = newEvent[json.RawMessage]("trajectory-inspector:select")
 	// RawSealingChanged tells every window the raw content was unlocked,
@@ -42,23 +40,10 @@ var (
 	// PluginApprovalFinished tells every window that the user decided the
 	// plugin change waiting in the plugin confirmation window.
 	PluginApprovalFinished = newEvent[control.PluginApprovalFinished]("plugin-approval-finished")
-	// PluginApprovalChanged tells the plugin confirmation window that a
-	// newer change replaced the one it shows.
-	PluginApprovalChanged = newEvent[struct{}]("plugin-approval-changed")
 	// WindowResized tells a window's page that it was resized, maximized or
 	// went into or out of full screen, so a custom title bar reads its
 	// state again (getCurrentWindow().onResized).
 	WindowResized = newEvent[struct{}]("window:resized")
-
-	// The desktop pet's window hears its feed, preferences, the mouse over
-	// it, the other windows on its screen, the idle time and a move to
-	// another screen (internal/toys owns the payloads).
-	ToysFeed    = newEvent[any]("toys:feed")
-	ToysPrefs   = newEvent[any]("toys:prefs")
-	ToysPointer = newEvent[any]("toys:pointer")
-	ToysFrames  = newEvent[any]("toys:frames")
-	ToysIdle    = newEvent[any]("toys:idle")
-	ToysScreen  = newEvent[any]("toys:screen")
 )
 
 // Event keeps the payload type at the Go call site. The surface selects the

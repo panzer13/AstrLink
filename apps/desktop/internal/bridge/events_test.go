@@ -26,15 +26,15 @@ func TestEventRoutingAndOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewRouter()
 		main := attach(t, r, Caller{WindowID: 1, Epoch: 1, Label: "main"})
-		toy := attach(t, r, Caller{WindowID: 2, Epoch: 2, Label: "toy-1"})
+		inspector := attach(t, r, Caller{WindowID: 2, Epoch: 2, Label: "inspector-1"})
 		for i := range 3 {
-			for _, event := range []string{"toys:pointer", "toys:frames", EventWindowResized} {
-				if err := r.Emit(toy.caller, event, i); err != nil {
+			for _, event := range []string{EventWindowFocus, EventWindowResized} {
+				if err := r.Emit(inspector.caller, event, i); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
-		for i, event := range []string{"app-update-status", "tray:navigate", "plugin-approval-changed", "app-update-status"} {
+		for i, event := range []string{"app-update-status", "tray:navigate", "plugin-approval-finished", "app-update-status"} {
 			if err := r.EmitLabel("main", event, i); err != nil {
 				t.Fatal(err)
 			}
@@ -43,22 +43,22 @@ func TestEventRoutingAndOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if len(main.out)+len(toy.out) != 0 {
+		if len(main.out)+len(inspector.out) != 0 {
 			t.Fatal("events sent before ready")
 		}
 		main.receive(t, r, Envelope{Kind: KindReady})
-		toy.receive(t, r, Envelope{Kind: KindReady, Document: "toy"})
-		for i, want := range []string{"app-update-status", "tray:navigate", "plugin-approval-changed", "app-update-status"} {
+		inspector.receive(t, r, Envelope{Kind: KindReady, Document: "inspector"})
+		for i, want := range []string{"app-update-status", "tray:navigate", "plugin-approval-finished", "app-update-status"} {
 			if got := main.next(t); got.Kind != KindEvent || got.Document != "d" || got.Name != want || string(got.Payload) != fmt.Sprint(i) {
 				t.Fatalf("event %d: %+v", i, got)
 			}
 		}
-		for _, event := range []string{"toys:pointer", "toys:frames", EventWindowResized} {
-			if got := toy.next(t); got.Name != event || got.Document != "toy" || string(got.Payload) != "2" {
+		for _, event := range []string{EventWindowFocus, EventWindowResized} {
+			if got := inspector.next(t); got.Name != event || got.Document != "inspector" || string(got.Payload) != "2" {
 				t.Fatalf("coalescing: %+v", got)
 			}
 		}
-		for _, ep := range []*testEndpoint{main, toy} {
+		for _, ep := range []*testEndpoint{main, inspector} {
 			if got := ep.next(t); got.Name != "theme-preference-changed" || string(got.Payload) != `"dark"` {
 				t.Fatalf("broadcast: %+v", got)
 			}
@@ -72,7 +72,7 @@ func TestEarlyEventCharges(t *testing.T) {
 		ep := attach(t, r, Caller{WindowID: 1})
 		p := r.current(ep.caller)
 		for _, n := range []int{500, 250} {
-			if err := r.Emit(ep.caller, "toys:frames", strings.Repeat("x", n)); err != nil {
+			if err := r.Emit(ep.caller, EventWindowResized, strings.Repeat("x", n)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -110,7 +110,7 @@ func TestLargeEventsWaitInOrderBehindReplies(t *testing.T) {
 				t.Fatal("failed to occupy all transfers")
 			}
 		}
-		names := []string{"plugin-approval-changed", "tray:navigate", "app-update-status", "tray:navigate"}
+		names := []string{"plugin-approval-finished", "tray:navigate", "app-update-status", "tray:navigate"}
 		values := []string{strings.Repeat("a", 250), "overview", strings.Repeat("b", 420), strings.Repeat("c", 350)}
 		for i, name := range names {
 			if err := r.Emit(ep.caller, name, values[i]); err != nil {
@@ -183,7 +183,7 @@ func TestQueuedEventBudget(t *testing.T) {
 				p := r.current(ep.caller)
 				q := &p.transfers
 				ep.receive(t, r, Envelope{Kind: KindReady})
-				names := []string{"plugin-approval-changed", "tray:navigate", "app-update-status"}
+				names := []string{"plugin-approval-finished", "tray:navigate", "app-update-status"}
 				values := []string{strings.Repeat("a", 300), strings.Repeat("b", 350), strings.Repeat("c", 400)}
 				total := 0
 				for i, name := range names {

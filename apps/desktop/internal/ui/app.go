@@ -40,47 +40,79 @@ type App struct {
 	// toys is the desktop pet, once the host started.
 	toys atomic.Pointer[toys.Runtime]
 
-	// builds counts the main windows built; the first is the startup one.
-	builds atomic.Int32
+	builds             atomic.Int32
+	deferredStartup    atomic.Bool
+	setDockVisible     func(bool)
+	badges             approvalBadges
+	acpNotices         acpNotices
+	pluginPresentation pluginPresentation
+	rawNotice          rawNotice
+	rawApproval        rawApprovalState
+	approvalMu         sync.Mutex
+	approvalUpdates    []*approvalUpdate
+	notifyApproval     func(context.Context, shell.NotificationOptions) error
 	// notices are the notices shown once.
 	notices notices
 	// legacyStorage is the main window's script handing the pages what
 	// the previous WebViews stored, read once.
 	legacyStorage func() string
+	legacyRun     legacyRunEntries
+	watchSession  func(context.Context)
 }
 
 // New returns the app's window runtime and registers its lifecycle hooks.
 // Call it on the graph before the host starts.
 func New(h *host.Host) *App {
-	a := &App{h: h}
+	a := &App{
+		h: h, badges: newApprovalBadges(shell.SetBadge),
+		setDockVisible: shell.SetDockVisible, notifyApproval: shell.Notify,
+		legacyRun: systemLegacyRunEntries(),
+	}
 	current.Store(a)
 	a.reclaim = NewReclaim(a.lookup)
 	a.tray = newTray(a)
 	a.legacyStorage = sync.OnceValue(func() string { return legacyStorageScript(readLegacyStorage(h.Instance().Identifier())) })
 	h.OnMainWindowPreload(a.legacyStorage)
 	h.OnPreload(toysPreload)
-	h.OnMainWindowOpened(a.mainOpened)
-	h.OnStarted(a.start)
+	a.registerMainWindow()
+	h.OnStarted(a.startBackground)
 	h.OnRecordsChanged(a.tray.recordsChanged)
 	h.OnPreferencesChanged(a.preferencesChanged)
+	h.OnRawSealingChanged(a.NotifyRawSealingChanged)
 
-	shell.Current().OnLaunch(a.ShowMain, a.secondInstance, a.openURL, func(id string) {
-		switch {
-		case id == hiddenNotificationID:
-			a.ShowMain()
-		case id == ApprovalLabel:
-			a.openApproval(true)
-		case id == control.PluginApprovalLabel:
-			_ = a.PluginApprovalWindow().Open(true)
-		case strings.HasPrefix(id, resetCreditNotificationPrefix):
-			a.tray.navigate("list")
-		case strings.HasPrefix(id, acpPermissionPrefix+"config-"):
-			a.tray.navigate("acpChanges")
-		case strings.HasPrefix(id, acpPermissionPrefix):
-			a.tray.navigate(acpActivityPage)
-		}
+	shell.Current().CloseNotificationsOnShutdown(ApprovalLabel, control.PluginApprovalLabel)
+	shell.Current().OnLaunch(a.ShowMain, a.secondInstance, a.openURL, a.notificationPressed)
+	shell.Current().OnNotificationAction(func(event shell.NotificationActionEvent) {
+		a.notificationAction(h, event)
 	})
 	return a
+}
+
+func (a *App) notificationAction(caller control.Caller, event shell.NotificationActionEvent) {
+	switch event.ActionID {
+	case "open":
+		a.notificationPressed(event.NotificationID)
+	case "deny":
+		a.acpNotices.deny(shell.Context(), caller, event.NotificationID)
+	}
+}
+
+func (a *App) notificationPressed(id string) {
+	switch {
+	case id == hiddenNotificationID:
+		a.ShowMain()
+	case id == ApprovalLabel:
+		a.openApproval(true)
+	case id == control.PluginApprovalLabel || strings.HasPrefix(id, control.PluginApprovalLabel+":"):
+		shell.CloseNotification(id)
+		_ = a.PluginApprovalWindow().Open(true)
+	case strings.HasPrefix(id, resetCreditNotificationPrefix):
+		a.tray.navigate("list")
+	case strings.HasPrefix(id, acpPermissionPrefix+"config-"):
+		a.tray.navigate("acpChanges")
+	case strings.HasPrefix(id, acpPermissionPrefix):
+		a.tray.navigate(acpActivityPage)
+	}
 }
 
 // Services are the bound services of windows, the tray, inspectors, files,
@@ -99,18 +131,22 @@ func (a *App) prefs() prefs.Preferences {
 
 func (a *App) locale() prefs.Locale { return a.prefs().Locale }
 
-// start runs on the lifecycle worker once the host started: Core, the
-// preferences and the main window are there.
-func (a *App) start() {
+// Background services start even if the main window was deferred.
+func (a *App) startBackground() {
 	ctx := shell.Context()
-	go a.removeLegacyAutostart()
+	shell.Current().Observe(func(context.Context) { a.removeLegacyAutostart() })
 	a.startCurrency(ctx)
 	a.tray.start(ctx)
-	go a.watchResetCredits(ctx)
-	go a.watchACPPermissions(ctx)
+	shell.Current().Observe(a.watchResetCredits)
+	shell.Current().Observe(a.watchACPPermissions)
+	// The native pet can run at silent login without creating any WebView.
 	a.startToys(ctx)
 	lock := a.sessionLock()
-	shell.Current().Observe(lock.Watch)
+	watch := a.watchSession
+	if watch == nil {
+		watch = lock.Watch
+	}
+	shell.Current().Observe(watch)
 	off := shell.OnResume(func() { lock.Lock("wake") })
 	context.AfterFunc(ctx, off)
 	if p := buildinfo.Current(); p.Development && p.DevURL != "" {
@@ -144,7 +180,7 @@ func (a *App) removeLegacyAutostart() {
 		identifier: buildinfo.Current().NativeID,
 		xdgConfig:  os.Getenv("XDG_CONFIG_HOME"),
 		removeMyGo: !a.prefs().Autostart,
-		run:        systemLegacyRunEntries(),
+		run:        a.legacyRun,
 	}
 	removed, err := legacy.Remove()
 	for _, entry := range removed {
@@ -164,29 +200,46 @@ func startHidden(values prefs.Preferences, args []string, openedAtLogin bool) bo
 	return values.Autostart && values.AutostartHidden && login
 }
 
+func (a *App) registerMainWindow() {
+	a.h.DeferMainWindow(func(values prefs.Preferences) bool {
+		deferWindow := startHidden(values, os.Args[1:], shell.OpenedAtLogin())
+		a.deferredStartup.Store(deferWindow)
+		return deferWindow
+	})
+	a.h.OnMainWindowOpened(a.mainOpened)
+	a.h.OnStarted(a.start)
+}
+
+// Set the initial Dock visibility before the tray starts. An unavailable
+// tray can then restore the Dock so the app remains reachable.
+func (a *App) start() {
+	if mac && a.setDockVisible != nil && a.h.MainWindow() == nil {
+		a.setDockVisible(false)
+	}
+}
+
 // mainOpened places each main window as it is built, hidden, and shows it.
 func (a *App) mainOpened(w *shell.Surface) {
 	w.OnClosing(func() { a.mainClosing(w) })
 	w.OnClosed(func() { a.windowClosed(host.MainLabel) })
+	show := w.Show
 	if a.builds.Add(1) > 1 {
 		// Built again after the hidden one was released: where it was.
 		a.startup.Restore(w)
-		w.OnReadyToShow(func() { bringToFront(w) })
-		return
-	}
-	if err := a.startup.FitToDisplay(w); err != nil {
-		log.Printf("astrlink: unable to size the main window for the current display: %v", err)
-	}
-	if startHidden(a.prefs(), os.Args[1:], shell.OpenedAtLogin()) {
-		a.reclaim.Hidden(host.MainLabel)
-		if mac {
-			shell.SetDockVisible(false)
+		show = func() { bringToFront(w) }
+	} else {
+		if err := a.startup.FitToDisplay(w); err != nil {
+			log.Printf("astrlink: unable to size the main window for the current display: %v", err)
 		}
-		return
+		// A deferred first build is an explicit show, just like a rebuild.
+		if a.deferredStartup.Load() {
+			show = func() { bringToFront(w) }
+		}
 	}
-	// Only foreground launches arm the WebView startup deadline. Keep the
-	// window mounted on load errors so the Go reload watcher can recover it.
-	w.OnReadyToShow(w.Show)
+	w.OnReadyToShow(func() {
+		show()
+		a.replayPluginApprovalFinished()
+	})
 }
 
 func (a *App) mainClosing(w *shell.Surface) {
@@ -213,8 +266,8 @@ func (a *App) hideMainToTray(w *shell.Surface) {
 	a.reclaim.Hidden(host.MainLabel)
 	// Hiding a window leaves a regular macOS app in the Dock; an accessory
 	// keeps the tray and pinned inspectors.
-	if mac {
-		shell.SetDockVisible(false)
+	if mac && a.setDockVisible != nil {
+		a.setDockVisible(false)
 	}
 	// An inspector following the list must not stay on screen showing a
 	// request the operator can no longer reach. Pinned ones stay.
@@ -249,11 +302,14 @@ func (a *App) noticesPath() string {
 	return ""
 }
 
-// ShowMain brings the main window up, building it again when the hidden
-// one was released.
+// ShowMain brings up the main window, building it on demand after a
+// silent launch or after the hidden window was released.
 func (a *App) ShowMain() {
-	if mac {
-		shell.SetDockVisible(true)
+	if a.reclaim == nil || a.h == nil {
+		return
+	}
+	if mac && a.setDockVisible != nil {
+		a.setDockVisible(true)
 	}
 	switch a.reclaim.Show(host.MainLabel) {
 	case ShowExisting:
@@ -385,6 +441,40 @@ func (l *linkInbox) deliver(link string) bool {
 
 // ---- Preferences and the currency ----
 
+type approvalUpdate struct {
+	preferences func(prefs.Preferences)
+	rawSealing  func()
+}
+
+// subscribeApprovalUpdates returns a cleanup for the mounted view's scope.
+// Callbacks may run on a host worker and should post updates to that scope.
+func (a *App) subscribeApprovalUpdates(preferences func(prefs.Preferences), rawSealing func()) func() {
+	sub := &approvalUpdate{preferences: preferences, rawSealing: rawSealing}
+	a.approvalMu.Lock()
+	a.approvalUpdates = append(a.approvalUpdates, sub)
+	a.approvalMu.Unlock()
+	return func() {
+		a.approvalMu.Lock()
+		a.approvalUpdates = slices.DeleteFunc(a.approvalUpdates, func(s *approvalUpdate) bool { return s == sub })
+		a.approvalMu.Unlock()
+	}
+}
+
+func (a *App) approvalSubscribers() []*approvalUpdate {
+	a.approvalMu.Lock()
+	defer a.approvalMu.Unlock()
+	return slices.Clone(a.approvalUpdates)
+}
+
+// NotifyRawSealingChanged asks live raw approval views to refresh their proof state.
+func (a *App) NotifyRawSealingChanged() {
+	for _, sub := range a.approvalSubscribers() {
+		if sub.rawSealing != nil {
+			sub.rawSealing()
+		}
+	}
+}
+
 func (a *App) preferencesChanged(previous, current prefs.Preferences) {
 	if previous.DisplayCurrency != current.DisplayCurrency || previous.UseSystemProxy != current.UseSystemProxy {
 		if rates := a.rates.Load(); rates != nil {
@@ -397,6 +487,11 @@ func (a *App) preferencesChanged(previous, current prefs.Preferences) {
 		// The pet says things.
 		if runtime := a.toys.Load(); runtime != nil {
 			runtime.PrefsChanged()
+		}
+	}
+	for _, sub := range a.approvalSubscribers() {
+		if sub.preferences != nil {
+			sub.preferences(current)
 		}
 	}
 	a.tray.preferencesChanged()

@@ -7,7 +7,6 @@ import {
   Tray,
   Window,
   type DesktopToysPreferences,
-  type HitRect,
   type TrayAction,
   type TrayPreferences,
 } from "./bindings";
@@ -36,9 +35,6 @@ export const windowCommands = {
   tray_state: (a: { tray?: TrayPreferences | null }) =>
     Tray.trayState(a.tray ?? null),
   tray_action: (a: { action: TrayAction }) => Tray.trayAction(a.action),
-  tray_popover_resize: (a: { height: number; devicePixelRatio: number }) =>
-    Tray.trayPopoverResize(a.height, a.devicePixelRatio),
-  tray_popover_hide: () => Tray.trayPopoverHide(),
   take_tray_navigation: () => Tray.takeTrayNavigation(),
 
   show_trajectory_inspector: (a: { selection: unknown }) =>
@@ -54,9 +50,8 @@ export const windowCommands = {
   set_trajectory_inspector_wide: (a: { wide: boolean }) =>
     TrajectoryInspector.setTrajectoryInspectorWide(a.wide),
 
-  toys_snapshot: () => Toys.toysSnapshot(),
+  import_legacy_pet_memo: (a: { raw: string }) =>
+    Toys.importLegacyPetMemo(a.raw),
   update_desktop_toys: (a: { input: DesktopToysPreferences }) =>
     Toys.updateDesktopToys(a.input),
-  toys_hit: (a: { rects: HitRect[]; hold: boolean; carry?: boolean | null }) =>
-    Toys.toysHit(a.rects, a.hold, a.carry ?? null),
 } satisfies CommandTable;

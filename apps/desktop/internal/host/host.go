@@ -32,6 +32,8 @@ const MainLabel = "main"
 // watched" state honest without any push channel from Core.
 const observerPollInterval = 4 * time.Second
 
+const observerStopTimeout = 2 * time.Second
+
 // Autostart is the login item.
 type Autostart interface {
 	Enabled() (bool, error)
@@ -39,8 +41,8 @@ type Autostart interface {
 }
 
 // Host is the running desktop app. New only allocates it; Start, called
-// once the app is ready, loads the preferences, starts Core and opens the
-// main window.
+// once the app is ready, loads the preferences, starts Core and optionally
+// opens the main window.
 type Host struct {
 	instance  instance.Instance
 	dirs      instance.Directories
@@ -58,8 +60,9 @@ type Host struct {
 	// applyTheme sets the appearance of native UI.
 	applyTheme func(theme prefs.ThemePreference)
 	// stop ends the background polls; stopped is closed once they ended.
-	stop    context.CancelFunc
-	stopped chan struct{}
+	stop            context.CancelFunc
+	stopped         chan struct{}
+	deferMainWindow func(prefs.Preferences) bool
 	// mainOpened takes over each main window as it is built
 	// (OnMainWindowOpened).
 	mainOpened func(w *shell.Surface)
@@ -78,6 +81,7 @@ type Host struct {
 	preferencesChanged []func(previous, current prefs.Preferences)
 	privacyPolicy      []func()
 	privacyReleases    []func()
+	rawSealingChanged  []func()
 }
 
 // New returns a host that has not started.
@@ -133,8 +137,20 @@ func (h *Host) OnPrivacyReleasesRead(fn func()) {
 	h.mu.Unlock()
 }
 
+// OnRawSealingChanged registers fn to run when raw sealing state changes,
+// so native approval windows refresh their proof options without WebView events.
+func (h *Host) OnRawSealingChanged(fn func()) {
+	h.mu.Lock()
+	h.rawSealingChanged = append(h.rawSealingChanged, fn)
+	h.mu.Unlock()
+}
+
 // SetAutostart replaces the login item, for the area that owns it.
 func (h *Host) SetAutostart(autostart Autostart) { h.autostart = autostart }
+
+// DeferMainWindow registers a startup policy before Start. When it returns
+// true the first explicit show creates the main window.
+func (h *Host) DeferMainWindow(fn func(prefs.Preferences) bool) { h.deferMainWindow = fn }
 
 // OnMainWindowOpened hands each main window, hidden as it is built, to fn,
 // which places and shows it: at Start, and again in OpenMainWindow. Without
@@ -171,6 +187,7 @@ func (h *Host) PrivacyReleasesRead() { h.run(&h.privacyReleases) }
 // changed.
 func (h *Host) RawSealingChanged() {
 	RawSealingChanged.Broadcast(struct{}{})
+	h.run(&h.rawSealingChanged)
 }
 
 // Instance is the instance this app runs as.
@@ -195,7 +212,7 @@ func (h *Host) Call(ctx context.Context, req control.Request) (control.Response,
 
 // Raw returns the raw content service.
 func (h *Host) Raw() raw.Raw {
-	return raw.Raw{Owner: CallerLabel, Core: rawCore{h}, Pins: rawPins{h}, Changed: h.RawSealingChanged, Locale: h.locale}
+	return raw.Raw{Core: rawCore{h}, Pins: rawPins{h}, Changed: h.RawSealingChanged, Locale: h.locale}
 }
 
 // locale is the language native prompts use.
@@ -299,8 +316,8 @@ func (h *Host) followSystemLanguages() {
 	prefs.SetSystemLanguages(func() []string { return languages() })
 }
 
-// Start loads the preferences, starts Core and opens the main window. It
-// runs on a worker once the app is ready.
+// Start loads preferences, starts Core and opens the main window unless
+// deferred. It runs on a worker once the app is ready.
 func (h *Host) Start() {
 	h.followSystemLanguages()
 	dirs, err := h.instance.Dirs()
@@ -336,8 +353,10 @@ func (h *Host) Start() {
 		return
 	}
 
-	if h.OpenMainWindow() == nil {
-		return
+	if h.deferMainWindow == nil || !h.deferMainWindow(values) {
+		if h.OpenMainWindow() == nil {
+			return
+		}
 	}
 	h.mu.Lock()
 	started := h.started
@@ -347,8 +366,7 @@ func (h *Host) Start() {
 	}
 }
 
-// OpenMainWindow builds the main window: at Start, and again after the
-// hidden one was released.
+// OpenMainWindow builds the main window at startup or on demand.
 func (h *Host) OpenMainWindow() *shell.Surface {
 	w := h.openMainWindow()
 	h.mu.Lock()
@@ -374,9 +392,14 @@ func (h *Host) Shutdown() {
 	if h.core == nil {
 		return
 	}
+	h.core.BeginShutdown()
 	if h.stop != nil {
 		h.stop()
-		<-h.stopped
+		select {
+		case <-h.stopped:
+		case <-time.After(observerStopTimeout):
+			log.Printf("astrlink: observer polling did not stop within %s; continuing Core shutdown", observerStopTimeout)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -460,7 +483,7 @@ func (h *Host) openMainWindow() *shell.Surface {
 	return w
 }
 
-// MainWindow returns the main window, or nil before Start or once it closed.
+// MainWindow returns the main window, or nil before its first build or once closed.
 func (h *Host) MainWindow() *shell.Surface {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -40,7 +40,7 @@ export const CLIENT_TYPES = [
 
 export type ClientType = (typeof CLIENT_TYPES)[number];
 
-export const CLIENT_HOSTS = ["paseo", "t3_code"] as const;
+export const CLIENT_HOSTS = ["lody", "paseo", "t3_code"] as const;
 
 export type ClientHost = (typeof CLIENT_HOSTS)[number];
 
@@ -821,6 +821,8 @@ export interface RequestActivityCall {
    * absent while it runs and when no final usage came back.
    */
   output_tokens?: number;
+  /** Final input and output total, when reported. */
+  total_tokens?: number;
   /** The provider of the last attempt; set once the call ended. */
   service_id?: string;
   /** The provider the call failed over from. */
@@ -2356,6 +2358,14 @@ export function parseRequestActivity(value: unknown): RequestActivity {
               output_tokens: nonNegativeIntAt(
                 call.output_tokens,
                 `${path}.output_tokens`,
+              ),
+            }),
+        ...(call.total_tokens == null
+          ? {}
+          : {
+              total_tokens: nonNegativeIntAt(
+                call.total_tokens,
+                `${path}.total_tokens`,
               ),
             }),
         ...(call.service_id == null

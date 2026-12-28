@@ -1,5 +1,9 @@
 import { isWebEdition } from "./edition";
 import type {
+  ConnectionRequest,
+  ConnectionStatus,
+} from "./native-host/bindings";
+import type {
   RelayAction,
   RelayEditorChange,
   RelayEditorID,
@@ -157,15 +161,6 @@ import {
   type RequestSessionPage,
 } from "./request-record-model";
 import {
-  parseRawAccessGrant,
-  parseRawAccessList,
-  parseRawAccessProofOutcome,
-  type RawAccessDecision,
-  type RawAccessGrant,
-  type RawAccessList,
-  type RawAccessProofOutcome,
-} from "./raw-access-model";
-import {
   parseRawSealingOutcome,
   parseRawSealingState,
   parseRawSealingStatus,
@@ -232,7 +227,6 @@ import {
   parsePluginInstallFailure,
   parsePluginInstallReview,
   parsePluginUpdateCheck,
-  parsePendingPluginApproval,
   parsePluginApprovalFinished,
   parsePluginTestResult,
   parseSessionMetadata,
@@ -252,7 +246,6 @@ import {
   type PluginInstallFailure,
   type PluginInstallReview,
   type PluginUpdateCheck,
-  type PendingPluginApproval,
   type PluginHostSettings,
   type PluginHostSettingsUpdate,
   type PluginList,
@@ -421,6 +414,10 @@ export async function updatePreferences(
   );
 }
 
+export function importLegacyPetMemo(raw: string): Promise<boolean> {
+  return invoke<boolean>("import_legacy_pet_memo", { raw });
+}
+
 /** Saves the desktop toy preferences; the host builds or closes the toys. */
 export async function updateDesktopToys(
   input: DesktopToysPreferences,
@@ -447,14 +444,6 @@ export async function trayAction(action: TrayAction): Promise<void> {
   await invoke<void>("tray_action", { action });
 }
 
-export async function trayPopoverResize(
-  height: number,
-  devicePixelRatio: number,
-): Promise<void> {
-  requireNativeBridge();
-  await invoke<void>("tray_popover_resize", { height, devicePixelRatio });
-}
-
 /**
  * Shortens a freshly placed main window to the overview's first two modules,
  * `height` CSS pixels drawn at `devicePixelRatio`. The host applies it once,
@@ -470,11 +459,6 @@ export async function fitMainWindowToContent(
     height,
     devicePixelRatio,
   });
-}
-
-export async function trayPopoverHide(): Promise<void> {
-  requireNativeBridge();
-  await invoke<void>("tray_popover_hide");
 }
 
 /** The page the tray left for the main window, handed over once. */
@@ -1142,40 +1126,6 @@ export async function getProjectMemoryEntry(
   requireNativeBridge();
   return parseMemoryEntryDetail(
     await invoke<unknown>("get_project_memory_entry", { query }),
-  );
-}
-
-export async function listRawAccess(): Promise<RawAccessList> {
-  requireNativeBridge();
-  return parseRawAccessList(await invoke<unknown>("list_raw_access"));
-}
-
-/**
- * Decides one agent raw access request. An approval always carries a proof:
- * the raw password, which the host forwards once and keeps no copy of, or a
- * request for Touch ID, which the host prompts for itself. Denying carries
- * none.
- */
-export async function decideRawAccess(
-  grantId: string,
-  decision: RawAccessDecision,
-  proof?: RawProof,
-): Promise<RawAccessProofOutcome> {
-  requireNativeBridge();
-  return parseRawAccessProofOutcome(
-    await invoke<unknown>("decide_raw_access", {
-      grantId,
-      decision,
-      proof: decision === "deny" ? null : (proof ?? null),
-    }),
-  );
-}
-
-/** Ends a running lasting grant before it ends on its own. */
-export async function revokeRawGrant(grantId: string): Promise<RawAccessGrant> {
-  requireNativeBridge();
-  return parseRawAccessGrant(
-    await invoke<unknown>("revoke_raw_grant", { grantId }),
   );
 }
 
@@ -1892,6 +1842,13 @@ export async function changeRelay(action: RelayAction): Promise<RelayStatus> {
   return invoke<RelayStatus>("acp_relay_action", { action });
 }
 
+export async function relayClient(
+  request: ConnectionRequest,
+): Promise<ConnectionStatus> {
+  requireNativeBridge();
+  return invoke<ConnectionStatus>("acp_relay_client", { request });
+}
+
 export async function getRelayEditors(): Promise<RelayEditorStatus[]> {
   requireNativeBridge();
   return invoke<RelayEditorStatus[]>("acp_relay_editors");
@@ -2077,26 +2034,7 @@ export function pluginApprovalOf(error: unknown): PluginApproval | null {
   }
 }
 
-/** The change waiting in the plugin confirmation window, for that window. */
-export async function pendingPluginApproval(): Promise<PendingPluginApproval | null> {
-  requireNativeBridge();
-  return parsePendingPluginApproval(
-    await invoke<unknown>("plugin_approval_pending"),
-  );
-}
-
-/**
- * Decides the change waiting for confirmation, from the confirmation window
- * alone. `kept` are the added capabilities the user left ticked.
- */
-export async function decidePluginApproval(
-  id: string,
-  approve: boolean,
-  kept?: string[],
-): Promise<void> {
-  requireNativeBridge();
-  await invoke<unknown>("plugin_approval_decide", { id, approve, kept });
-}
+export { pluginApprovalPendingID } from "./control-error";
 
 /** Brings the confirmation window back; false when nothing waits in it. */
 export async function openPluginApproval(): Promise<boolean> {
@@ -2116,14 +2054,6 @@ export async function listenPluginApprovalFinished(
       // A malformed announcement changes nothing.
     }
   });
-}
-
-/** Calls onChange when a newer change replaced the one waiting. */
-export async function listenPluginApprovalChanged(
-  onChange: () => void,
-): Promise<() => void> {
-  if (isWebEdition || !hasNativeBridge()) return () => {};
-  return listen("plugin-approval-changed", () => onChange());
 }
 
 /**

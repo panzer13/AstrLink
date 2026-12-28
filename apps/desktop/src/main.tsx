@@ -19,17 +19,15 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import App from "./App";
 import { getAppBranding } from "./app-branding";
 import { AppErrorBoundary } from "./AppErrorBoundary";
-import { getDisplayCurrency, getPreferences } from "./bridge";
+import {
+  getDisplayCurrency,
+  getPreferences,
+  importLegacyPetMemo,
+} from "./bridge";
 import { applyLocale, i18n, isLocale, useT } from "./i18n";
-import { PluginApprovalWindow } from "./PluginApprovalWindow";
-import { isPluginApprovalWindow } from "./plugin-approval-window";
-import { RawAccessApprovalWindow } from "./RawAccessApprovalWindow";
-import { isRawAccessApprovalWindow } from "./raw-access-approval-window";
 import { TrajectoryInspectorWindow } from "./TrajectoryInspectorWindow";
 import { isTrajectoryInspectorWindow } from "./trajectory-inspector-window";
-import { TrayPopoverWindow } from "./TrayPopover";
-import { isTrayPopoverWindow } from "./tray-popover-window";
-import { ToyWindow, toyWindowLabel } from "./toys/ToyWindow";
+import { getCurrentWindow } from "./native-host/window";
 import { WindowChrome, WindowChromeProvider } from "./WindowChrome";
 import { getDesktopPlatform } from "./window-chrome";
 import { applyTheme, initializeTheme } from "./theme";
@@ -62,18 +60,7 @@ document.title = branding.name;
 const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
 if (favicon) favicon.href = branding.logo;
 document.documentElement.dataset.desktopPlatform = desktopPlatform;
-// The tray popover paints its own panel on a transparent window: no title
-// bar, no page background.
-const trayPopover = isTrayPopoverWindow();
-if (trayPopover) document.documentElement.dataset.surface = "tray-popover";
-// The desktop pet draws on a transparent window in her own fixed look.
-const toy = isWebEdition ? null : toyWindowLabel();
-if (toy) {
-  document.documentElement.dataset.surface = "toy";
-  document.documentElement.dataset.theme = "light";
-}
-
-if (!toy) initializeTheme();
+initializeTheme();
 initializeScrollbarAutoHide();
 initializeScrollbarGutter();
 
@@ -111,7 +98,7 @@ async function loadPreferences(): Promise<void> {
       );
     // Register before reading preferences so an inspector cannot miss a change.
     await listen("theme-preference-changed", ({ payload }) => {
-      if (isThemePreference(payload) && !toy) {
+      if (isThemePreference(payload)) {
         themeUpdated = true;
         applyTheme(payload);
       }
@@ -122,7 +109,7 @@ async function loadPreferences(): Promise<void> {
   const settings = await getPreferences();
   if (!quotaDisplayUpdated)
     applyQuotaDisplayMode(settings.values.quota_display_mode);
-  if (!themeUpdated && !toy) applyTheme(settings.values.theme);
+  if (!themeUpdated) applyTheme(settings.values.theme);
   await applyLocale(settings.values.locale);
 }
 
@@ -139,26 +126,38 @@ if (!isWebEdition)
     // Browser preview has no preferences IPC.
   });
 
+// Run once per normal main document, outside React StrictMode. Keep the
+// original value if storage is blocked or the native write fails.
+async function migratePetMemo() {
+  try {
+    const key = "astrlink.toys.pet";
+    const raw = localStorage.getItem(key);
+    if (raw === null) return;
+    const imported = await importLegacyPetMemo(raw).catch(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return localStorage.getItem(key) === raw && importLegacyPetMemo(raw);
+    });
+    if (imported && localStorage.getItem(key) === raw)
+      localStorage.removeItem(key);
+  } catch {
+    // A later main-window mount can retry.
+  }
+}
+if (!isWebEdition && isDesktopHost() && getCurrentWindow().label === "main")
+  void migratePetMemo();
+
 function LocaleGate({ children }: { children: ReactNode }) {
   useT();
   return children;
 }
 
-// Every window loads this bundle; the label decides which app it becomes.
+// Every WebView loads this bundle; the label decides which app it becomes.
 const surface = isWebEdition ? (
   <ConsoleEntry>
     <App />
   </ConsoleEntry>
-) : toy ? (
-  <ToyWindow label={toy} />
-) : trayPopover ? (
-  <TrayPopoverWindow />
 ) : isTrajectoryInspectorWindow() ? (
   <TrajectoryInspectorWindow />
-) : isRawAccessApprovalWindow() ? (
-  <RawAccessApprovalWindow />
-) : isPluginApprovalWindow() ? (
-  <PluginApprovalWindow />
 ) : (
   <App />
 );
@@ -176,12 +175,10 @@ createRoot(root).render(
       <LocaleGate>
         <TooltipProvider>
           <WindowChromeProvider>
-            {trayPopover || toy || isWebEdition ? null : (
-              <WindowChrome platform={desktopPlatform} />
-            )}
+            {isWebEdition ? null : <WindowChrome platform={desktopPlatform} />}
             <AppErrorBoundary>{surface}</AppErrorBoundary>
           </WindowChromeProvider>
-          {trayPopover || toy ? null : <Toaster position="bottom-right" />}
+          <Toaster position="bottom-right" />
         </TooltipProvider>
       </LocaleGate>
     </I18nextProvider>

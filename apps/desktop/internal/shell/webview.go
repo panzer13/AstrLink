@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/astrlink/desktop/internal/bridge"
 	"github.com/QuantumNous/astrlink/desktop/internal/buildinfo"
+	"github.com/QuantumNous/astrlink/desktop/internal/nativeui"
 )
 
 func Preload(label string) string {
@@ -44,7 +45,7 @@ func (s *Surface) mount(cx *core.Scope) core.Node {
 		script = prefix + script
 	}
 	script = `if (window === window.top && location.protocol + "//" + location.host === ` + string(quoted) + ") {\n" + script + "\n}"
-	return core.WebView{
+	view := core.WebView{
 		TestID:                          "desktop-page",
 		Ref:                             s.view,
 		Source:                          core.WebSrc(a.profile.FrontendURL("/")),
@@ -58,6 +59,22 @@ func (s *Surface) mount(cx *core.Scope) core.Node {
 		},
 		OnError: s.webError,
 	}
+	if !s.options.Transparent {
+		// Paint the theme-matched page backdrop on opaque windows so Windows
+		// DXGI_SCALING_NONE swap-chain edges and WebView2/WebKit defaults match
+		// light and dark themes during resize and initial load (#176).
+		view.StyleFunc = func() core.Style {
+			return core.Style{
+				FlexGrow:   1,
+				Background: webViewBackground(cx.Dark()),
+			}
+		}
+	}
+	return view
+}
+
+func webViewBackground(dark bool) core.Color {
+	return nativeui.Theme(dark).Background
 }
 
 func (s *Surface) receive(m core.WebMessage) {
@@ -239,6 +256,10 @@ func (s *Surface) signalReady() {
 
 func (s *Surface) OnReadyToShow(fn func()) {
 	s.do(func() {
+		if s.native {
+			s.enqueue(fn)
+			return
+		}
 		if !s.shown {
 			s.ready = fn
 			// A foreground launch can fail before the first Show or Focus.
@@ -257,6 +278,9 @@ func ReloadAll() bool {
 	reloaded := false
 	_ = a.Do(a.ctx, func() error {
 		for _, s := range a.windows {
+			if s.view == nil {
+				continue
+			}
 			s.detach()
 			s.loadFailed = false
 			s.signalReady()

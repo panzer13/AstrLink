@@ -11,12 +11,11 @@ import {
   type Say,
 } from "./pet-brain";
 import { actOf, faceOf, moodOf, poseOf } from "./pet-draw";
-import { gearAt, gearOf } from "./pet-gear";
+import { gearAt, gearOf, wornGear } from "./pet-gear";
 import { build, kitOf, kitPx, onScreen } from "./pet-kit";
 import { petWords } from "./pet-words";
 import { cfg } from "./toy-config";
-import { readIdle, readScreenMove } from "./toy-feed";
-import type { Frames } from "./toy-frames";
+import { readIdle, readScreenMove, type Frames } from "./toy-frames";
 import type { Pen } from "../live-crew-draw";
 import { defaultDesktopToys } from "../preferences-model";
 
@@ -415,6 +414,16 @@ describe("what happens in the conversations", () => {
   });
 
   it("wears what today's tokens have earned", () => {
+    expect([0, 1, 2, 3, 4, 5, 6, 7].map(wornGear)).toEqual([
+      null,
+      "star",
+      "star",
+      "flower",
+      "flower",
+      "bow",
+      "bow",
+      "crown",
+    ]);
     expect(gearOf(0)).toHaveLength(0);
     expect(gearOf(3)).toHaveLength(2);
     expect(gearOf(5)).toHaveLength(3);
@@ -458,6 +467,36 @@ describe("what happens in the conversations", () => {
     run(3);
     for (const o of brain.orbs.values())
       expect(Math.abs(o.x - brain.x)).toBeGreaterThanOrEqual(brain.half() + 40);
+  });
+
+  it("keeps the six preview orbs distinct in a corner, including consecutive replies", () => {
+    const crew = Array.from({ length: 6 }, (_, order) =>
+      member({ id: String(order), order }),
+    );
+    const { brain, run } = setup(crew);
+    brain.x = brain.half() + 6;
+    brain.foot = brain.frames.top + brain.shape().tall + 6;
+    run(1);
+    brain.reply(crew[0]);
+    brain.reply(crew[1]);
+    run(1);
+    const orbs = Array.from(brain.orbs.values());
+    expect(orbs).toHaveLength(6);
+    expect(orbs.filter((o) => o.hold > 0)).toHaveLength(1);
+    for (const [i, o] of orbs.entries()) {
+      expect(o.x).toBeGreaterThan(brain.x + brain.half());
+      expect(o.y).toBeGreaterThanOrEqual(brain.frames.top + 20);
+      for (const q of orbs.slice(0, i))
+        expect(Math.hypot(o.x - q.x, o.y - q.y)).toBeGreaterThan(35);
+    }
+  });
+
+  it("still celebrates in calm mode without an automatic hop", () => {
+    cfg.prefs.level = "calm";
+    const { brain } = setup();
+    brain.milestone(1);
+    expect(brain.hop).toBe(0);
+    expect(brain.bubbles[0]?.say.kind).toBe("milestone");
   });
 
   it("dresses as the client with the most conversations going", () => {
@@ -880,6 +919,153 @@ describe("her own poses", () => {
     expect(kitPx()).toBe(1);
   });
 
+  it("plays distinct action frames on the clip clock and replaces the bow with a crown", () => {
+    for (const client of [
+      "claude_code",
+      "codex",
+      "deepseek_harness",
+      "gemini_cli",
+    ] as const) {
+      const kit = kitOf(client)!;
+      for (const clip of ["greet", "stretch"]) {
+        const pose = { clip, face: null, pace: 0, t: 0 };
+        const length = kit.clips[clip].reduce((ms, f) => ms + f.ms, 0) / 1000;
+        expect(build(kit, { ...pose, clipTime: length + 0.5 }).key).toBe(
+          build(kit, pose).key,
+        );
+      }
+      const wave = { clip: "greet", pace: 0, t: 0.5 };
+      expect(build(kit, { ...wave, face: "blink" }).key).toBe(
+        build(kit, { ...wave, face: null }).key,
+      );
+      for (const clip of [
+        "type",
+        "read",
+        "sketch",
+        "think",
+        "greet",
+        "lens",
+        "doze",
+      ]) {
+        const pose = { clip, face: null, pace: 0, t: 15 };
+        const initial = build(kit, { ...pose, clipTime: 0 });
+        const next = build(kit, {
+          ...pose,
+          clipTime: (kit.clips[clip][0].ms + 1) / 1000,
+        });
+        expect(next.cells.join("")).not.toBe(initial.cells.join(""));
+        if (clip === "think") {
+          const blink = { ...pose, face: "blink" as const };
+          expect(build(kit, { ...blink, clipTime: 1.3 }).cells.join("")).toBe(
+            build(kit, { ...blink, clipTime: 0 }).cells.join(""),
+          );
+        }
+      }
+      const pose = { clip: "idle", face: null, pace: 1, t: 0 };
+      const bow = build(kit, { ...pose, gear: wornGear(5) });
+      const crown = build(kit, { ...pose, gear: wornGear(7) });
+      expect(bow.cells).not.toEqual(crown.cells);
+      // A side clip leaves the curl free. It should never poke through
+      // a bow or crown, even when it would normally sway at 0.5s.
+      for (const gear of ["star", "flower", "bow", "crown"] as const) {
+        const still = build(kit, { ...pose, gear });
+        const sway = build(kit, { ...pose, gear, t: 0.5 });
+        expect(sway === still).toBe(gear === "bow" || gear === "crown");
+      }
+    }
+  });
+
+  it("keeps the downward gaze and covers the irises when blinking mid-stroke", () => {
+    for (const client of [
+      "claude_code",
+      "codex",
+      "deepseek_harness",
+      "gemini_cli",
+    ] as const) {
+      const kit = kitOf(client)!;
+      const pose = { clip: "sketch", face: null, pace: 0, t: 0.5 };
+      const writing = build(kit, pose);
+      const reading = build(kit, { ...pose, clip: "read" });
+      const blink = { ...pose, face: "blink" as const };
+      const shut = build(kit, blink);
+      const rest = build(kit, { ...blink, clip: "idle" });
+      const rows = (b: typeof writing, start: number, end: number) =>
+        b.cells.slice(start * kit.w, end * kit.w).join("");
+      expect(rows(writing, 55, 65)).toBe(rows(reading, 55, 65));
+      expect(rows(shut, 60, 65)).toBe(rows(rest, 60, 65));
+      expect(rows(shut, 69, 86)).toBe(rows(writing, 69, 86));
+      expect(rows(writing, 70, 76)).not.toBe(
+        rows(build(kit, { ...pose, t: 0 }), 70, 76),
+      );
+    }
+  });
+
+  it("animates each pet through a fixed keystroke without shifting the hands or eyes", () => {
+    for (const client of [
+      "claude_code",
+      "codex",
+      "deepseek_harness",
+      "gemini_cli",
+    ] as const) {
+      const kit = kitOf(client)!;
+      const pose = { clip: "type", face: null, clipTime: 0.35, pace: 0, t: 0 };
+      const rest = build(kit, pose);
+      let ms = 0;
+      let moved = false;
+      for (const step of kit.clips.idle) {
+        const frame = build(kit, { ...pose, idleTime: (ms + 1) / 1000 });
+        moved ||= frame.cells.some((cell, i) => cell !== rest.cells[i]);
+        for (let y = 55; y < 86; y++) {
+          const start = y * kit.w + 27;
+          expect(frame.cells.slice(start, start + 31).join("")).toBe(
+            rest.cells.slice(start, start + 31).join(""),
+          );
+        }
+        ms += step.ms;
+      }
+      expect(moved).toBe(true);
+      expect(build(kit, { ...pose, idleTime: (ms + 1) / 1000 })).toBe(rest);
+    }
+  });
+
+  it("moves Gemini's ears, hair and foot with the hop while keeping her smile", () => {
+    const kit = kitOf("gemini_cli")!;
+    const pose = { clip: "idle", face: "happy", pace: 1, t: 0 } as const;
+    const still = build(kit, pose);
+    const peak = build(kit, { ...pose, hop: 0.5 });
+    // The tails now reach face height. Check the expression, hair and shoe
+    // separately so motion at the sides cannot mask a missing gesture.
+    const changed = (x: number, y: number, width: number, height: number) => {
+      for (let row = y; row < y + height; row++) {
+        const start = row * kit.w + x;
+        if (
+          peak.cells.slice(start, start + width).join("") !==
+          still.cells.slice(start, start + width).join("")
+        )
+          return true;
+      }
+      return false;
+    };
+    expect(changed(22, 30, 40, 11)).toBe(true);
+    expect(changed(20, 55, 43, 15)).toBe(false);
+    expect(changed(18, 80, 11, 16)).toBe(true);
+    expect(changed(45, 100, 9, 10)).toBe(true);
+    expect(changed(2, 56, 14, 35)).toBe(true);
+    expect(changed(70, 54, 13, 31)).toBe(true);
+    expect(changed(70, 90, 13, 17)).toBe(true);
+
+    const twitch = { ...pose, clipTime: 2.18 };
+    expect(build(kit, twitch)).not.toBe(still);
+    for (const face of ["shy", "pout", "sparkle", "wow", "wince"] as const) {
+      expect(build(kit, { ...twitch, face, hop: 0.5 })).toBe(
+        build(kit, { ...pose, face }),
+      );
+    }
+    expect(build(kit, { ...twitch, pace: 0 })).toBe(
+      build(kit, { ...pose, pace: 0 }),
+    );
+  });
+
   it("lays a face over her picture, and swings one foot at a time", () => {
     const { brain } = setup();
     const kit = kitOf(brain.client)!;
@@ -891,14 +1077,16 @@ describe("her own poses", () => {
         .slice(blink.y * kit.w, (blink.y + blink.rows.length) * kit.w)
         .join("");
     expect(eyes(shut)).not.toBe(eyes(open));
-    // A frame with a face of its own keeps it.
-    const own = kit.ownFace[0];
-    const clip = Object.keys(kit.clips).find(
-      (c) => kit.clips[c][0].frame === own,
-    )!;
-    expect(build(kit, { clip, face: "blink", pace: 0, t: 0 }).key).toBe(
-      build(kit, { clip, face: null, pace: 0, t: 0 }).key,
-    );
+    for (const clip of ["lens", "held", "doze"]) {
+      expect(build(kit, { clip, face: "blink", pace: 0, t: 0 }).key).toBe(
+        build(kit, { clip, face: null, pace: 0, t: 0 }).key,
+      );
+    }
+    for (const clip of ["type", "read", "sketch", "think", "greet"]) {
+      expect(eyes(build(kit, { clip, face: "blink", pace: 0, t: 0 }))).not.toBe(
+        eyes(build(kit, { clip, face: null, pace: 0, t: 0 })),
+      );
+    }
     // A face she was not drawn with leaves hers as it is.
     const missing = (
       ["happy", "shy", "sparkle", "pout", "wow", "wince"] as const
