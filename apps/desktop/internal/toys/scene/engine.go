@@ -62,6 +62,7 @@ type PetEngine struct {
 	key                 uint64
 	memo                Memo
 	dirty               bool
+	snapshotPending     bool
 	savedAt             float64
 	client              prefs.PetCharacter
 	crew                crew
@@ -102,14 +103,18 @@ type PetEngine struct {
 	awayReplies int
 	awayToday   *Today
 
-	bubbles                  []bubble
-	bubbleAge                float64
-	bubbleHover              bool
-	menu                     *Point
-	menuPage, trial, drink   MenuID
-	sipTime                  float64
-	layout                   Layout
-	bubbleBounds, menuBounds Rect
+	bubbles                                        []bubble
+	bubbleAge                                      float64
+	bubbleHover                                    bool
+	menu                                           *Point
+	menuPage, trial, drink                         MenuID
+	teaGroup, selectedDrink, teaTarget, trackPiece MenuID
+	teaBought                                      bool
+	teaStock                                       *TeaStock
+	sipTime                                        float64
+	teaGains                                       map[prefs.PetCharacter]TeaGain
+	layout                                         Layout
+	bubbleBounds, menuBounds                       Rect
 }
 
 // NewEngine starts with default preferences until the host supplies a snapshot.
@@ -118,6 +123,7 @@ func NewEngine(opts ...Option) *PetEngine {
 		cfg:      Prefs{DesktopToysPreferences: prefs.DefaultDesktopToys(), Locale: prefs.LocaleEn},
 		location: time.Local, rand: seededRandom(5),
 		client: prefs.PetDeepseekHarness, crew: crew{entered: -1},
+		teaGains: make(map[prefs.PetCharacter]TeaGain),
 		geometry: Geometry{W: 1024, H: 768, Top: 24, Floor: 766, DPR: 1, Scale: 1},
 		blinkAt:  2.5, whimAt: 9,
 	}
@@ -136,6 +142,22 @@ func (e *PetEngine) Memo() Memo {
 	return m
 }
 
+func (e *PetEngine) markDirty() {
+	e.dirty = true
+	e.snapshotPending = true
+}
+
+// TakeMemoSnapshot hands the overlay an immutable shutdown snapshot only
+// when progress changes. Publishing it is independent of the disk debounce.
+func (e *PetEngine) TakeMemoSnapshot() *Memo {
+	if !e.snapshotPending {
+		return nil
+	}
+	e.snapshotPending = false
+	m := e.Memo()
+	return &m
+}
+
 // MaxMemoCount bounds each daily counter in memory and on disk.
 const MaxMemoCount = 1_000_000_000
 
@@ -150,7 +172,7 @@ func ResetDay(m Memo, day string) Memo {
 	if m.Date != day {
 		m.Date = day
 		m.Replies, m.Pats = 0, 0
-		m.Companionship.Shelf.EarnedToday = 0
+		m.Companionship.Shelf.FedToday = 0
 		m.Milestones = nil
 		m.LastMilestone, m.LastMilestoneAt = 0, 0
 	}
@@ -174,13 +196,16 @@ func (e *PetEngine) clock(at time.Time) {
 	day := e.wall.Format(time.DateOnly)
 	if e.memo.Date == "" {
 		e.memo.Date = day
+		e.snapshotPending = true
 		return
 	}
 	if e.memo.Date != day {
 		e.memo = ResetDay(e.memo, day)
+		clear(e.teaGains)
+		e.teaGroup, e.selectedDrink, e.teaTarget, e.trackPiece = "", "", "", ""
 		e.today, e.awayToday = nil, nil
 		e.dropDayBubbles()
-		e.dirty = true
+		e.markDirty()
 	}
 }
 
@@ -208,6 +233,9 @@ func (e *PetEngine) Apply(in Input) {
 	if in.Memo != nil {
 		prevDate := e.memo.Date
 		e.memo = *in.Memo
+		e.snapshotPending = true
+		clear(e.teaGains)
+		e.teaGroup, e.selectedDrink, e.teaTarget, e.trackPiece = "", "", "", ""
 		e.memo.Milestones = slices.Clone(in.Memo.Milestones)
 		if prevDate != "" && e.memo.Date != "" && e.memo.Date != prevDate {
 			e.today, e.awayToday = nil, nil
@@ -264,7 +292,7 @@ func (e *PetEngine) Apply(in Input) {
 		if kits[e.cfg.Pet.Character] != nil && !e.memo.CharacterTouched {
 			// An explicit choice can match the default, even before the first tick.
 			e.memo.CharacterTouched = true
-			e.dirty = true
+			e.markDirty()
 		}
 	}
 	if in.Carry != nil {
@@ -464,8 +492,9 @@ func (e *PetEngine) frame() Frame {
 	e.overlays(&f)
 	// Hash the resolved snapshot, excluding scheduler and event state. The
 	// same visible frame must have the same key across engines and restarts.
+	// Encode by pointer to avoid a second copy of the entire menu and book.
 	h := fnv.New64a()
-	if err := json.NewEncoder(h).Encode(f); err == nil {
+	if err := json.NewEncoder(h).Encode(&f); err == nil {
 		e.key = h.Sum64()
 	} else {
 		e.key++
@@ -566,7 +595,7 @@ func (e *PetEngine) usage(t *Today) {
 	}
 	m.Milestones = append(m.Milestones, Milestone{Tokens: tokens, At: at})
 	m.LastMilestone, m.LastMilestoneAt = tokens, at
-	e.dirty = true
+	e.markDirty()
 	if e.away() {
 		return
 	}
@@ -594,7 +623,7 @@ func (e *PetEngine) countReply(at int64, client string) {
 			}
 			e.memo.Companionship.earn(e.memo.Date, id, sharedWork)
 		}
-		e.dirty = true
+		e.markDirty()
 	}
 	if e.away() {
 		incCount(&e.awayReplies)

@@ -1,4 +1,5 @@
 import { tokenClientIds } from "./client-catalog";
+import { parseNetworkAddresses, type NetworkAddress } from "./core-model";
 import type { CodexModelReasoning } from "./native-host/bindings";
 import type { ModelRedirect } from "./failure-policy-model";
 import { serviceBuiltinRedirects, type ServiceKind } from "./service-model";
@@ -108,7 +109,7 @@ export function parseCodexModelReasoning(
 }
 
 export interface ClientConfigModels {
-  /** Required for every client but Claude Code. */
+  /** Claude Code and Claude Desktop can use their own defaults. */
   model?: string;
   haikuModel?: string;
   sonnetModel?: string;
@@ -116,6 +117,8 @@ export interface ClientConfigModels {
   fableModel?: string;
   /** Claude Code's `CLAUDE_CODE_SUBAGENT_MODEL`. */
   subagentModel?: string;
+  /** Use the full window on Claude Code models with 1M context. */
+  claude1m?: boolean;
   /** Codex's `model_reasoning_effort`; absent leaves Codex's default. */
   reasoningEffort?: string;
   /** The models a list client switches between. */
@@ -154,7 +157,7 @@ const claudeFields = [
 ] as const satisfies readonly (keyof ClientConfigModels)[];
 
 const builtinModelFields = {
-  claude: claudeFields,
+  claude: [...claudeFields, "claude1m"],
   codex: ["model", "models", "reasoningEffort"],
   gemini: ["model"],
   opencode: ["model", "models"],
@@ -187,7 +190,7 @@ export function clientModelFields(
 export type ClientConfigState =
   | "not_configured"
   | "configured"
-  /** Still ours, pointing at a port the gateway no longer uses. */
+  /** Still ours, pointing at an old port or unavailable address. */
   | "outdated"
   /** Another AstrLink on this computer wrote it for its own address. */
   | "elsewhere"
@@ -218,6 +221,8 @@ export interface ClientConfigStatus {
   exists: boolean[];
   state: ClientConfigState;
   token_id: string | null;
+  /** Omitted for the gateway's local address. */
+  network_ip?: string;
   /**
    * The models a config AstrLink wrote holds now. The client may have picked
    * them itself since, like with Codex's `/model`.
@@ -237,6 +242,7 @@ export interface ClientConfigStatus {
 export interface ClientConfigOverview {
   /** This computer's clients, then each running WSL distribution's. */
   clients: ClientConfigStatus[];
+  network_addresses?: NetworkAddress[];
   /** WSL distributions whose clients went unchecked, usually stopped ones. */
   wsl_unchecked: string[];
   /** Whether WSL clients reach the gateway at localhost (mirrored networking). */
@@ -282,6 +288,7 @@ export interface ClientConfigItem {
   action: ClientConfigAction;
   /** Required for a write; ignored for a removal. */
   models?: ClientConfigModels;
+  network_ip?: string;
 }
 
 /** Only model IDs cross the bridge, never the settings inside each entry. */
@@ -563,13 +570,15 @@ function parseModels(
   for (const [key, item] of Object.entries(objectAt(value, path))) {
     const at = `${path}.${key}`;
     if (!fields.includes(key)) invalid(at, "unexpected field");
-    if (key === "contextWindow" || key === "maxTokens") {
+    if (key === "claude1m") {
+      models.claude1m = booleanAt(item, at);
+    } else if (key === "contextWindow" || key === "maxTokens") {
       models[key] = countAt(item, at, 1, maxPiLimit);
     } else if (key === "models") {
       const list = arrayAt(item, at);
-      // Older Pi writes could append a separate default to a full list.
-      const maxOnDisk = entry.id === "pi" ? maxListModels + 1 : maxListModels;
-      if (list.length > maxOnDisk) invalid(at, "too many models");
+      // Older writes could add a separate default to a full list. Keep
+      // every choice visible so the user can reduce it before writing.
+      if (list.length > maxListModels + 1) invalid(at, "too many models");
       models.models = list.map((model, index) =>
         lineAt(model, `${at}[${index}]`, 256),
       );
@@ -621,6 +630,7 @@ function parseStatus(
       "exists",
       "state",
       "token_id",
+      ...(Object.hasOwn(status, "network_ip") ? ["network_ip"] : []),
       "models",
       "notes",
       "paste_since_unix",
@@ -666,6 +676,9 @@ function parseStatus(
     exists,
     state,
     token_id: tokenID,
+    ...(status.network_ip !== undefined && {
+      network_ip: lineAt(status.network_ip, `${path}.network_ip`, 64),
+    }),
     models: parseModels(status.models, slot.entry, `${path}.models`),
     notes: arrayAt(status.notes, `${path}.notes`).map((item, index) =>
       noteAt(item, `${path}.notes[${index}]`),
@@ -705,7 +718,15 @@ export function parseClientConfigOverview(
   const root = objectAt(value, "$");
   exactKeys(
     root,
-    ["clients", "wsl_unchecked", "wsl_localhost", "installed"],
+    [
+      "clients",
+      "wsl_unchecked",
+      "wsl_localhost",
+      "installed",
+      ...(Object.hasOwn(root, "network_addresses")
+        ? ["network_addresses"]
+        : []),
+    ],
     "$",
   );
   const slots: StatusSlot[] = catalog.clients
@@ -743,6 +764,11 @@ export function parseClientConfigOverview(
   );
   return {
     clients,
+    ...(root.network_addresses !== undefined && {
+      network_addresses: parseNetworkAddresses({
+        addresses: root.network_addresses,
+      }).addresses,
+    }),
     wsl_unchecked: arrayAt(root.wsl_unchecked, "$.wsl_unchecked").map(
       (item, index) => lineAt(item, `$.wsl_unchecked[${index}]`, 255),
     ),
@@ -1152,15 +1178,22 @@ export function availableModels<S extends CatalogService>(
   return available;
 }
 
-/** Every model a config names, the default first. */
-export function configModels(models: CurrentModels): string[] {
+/** Claude Code consumes the context suffix before sending the model ID. */
+export function gatewayModelId(client: string, id: string): string {
+  return client === "claude" ? id.replace(/\[1m\]$/i, "") : id;
+}
+
+/** Every gateway model a config names, the default first. */
+export function configModels(client: string, models: CurrentModels): string[] {
   return [
     ...new Set(
       [
         models.model,
         ...claudeFields.slice(1).map((field) => models[field]),
         ...(models.models ?? []),
-      ].filter((model): model is string => Boolean(model)),
+      ]
+        .filter((model): model is string => Boolean(model))
+        .map((model) => gatewayModelId(client, model.trim())),
     ),
   ];
 }
@@ -1170,10 +1203,12 @@ export function configModels(models: CurrentModels): string[] {
  * local catalog only; nothing is asked upstream.
  */
 export function missingModels(
-  status: Pick<ClientConfigStatus, "models">,
+  status: Pick<ClientConfigStatus, "client" | "models">,
   available: ReadonlySet<string>,
 ): string[] {
-  return configModels(status.models).filter((model) => !available.has(model));
+  return configModels(status.client, status.models).filter(
+    (model) => !available.has(model),
+  );
 }
 
 /** Why a config this token holds needs the user, most pressing first. */

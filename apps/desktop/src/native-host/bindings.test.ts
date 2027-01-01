@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import contract from "../../internal/bridge/testdata/desktop-contract.json";
+import { downloadAppUpdate } from "../update-bridge";
+import { browserUpdateSnapshot } from "../update-model";
 import * as bindings from "./bindings";
 import { commandTable } from "./core";
 import { eventTable } from "./events";
@@ -45,8 +47,39 @@ describe("desktop client compatibility", () => {
       new URL("./bindings.ts", import.meta.url),
       "utf8",
     );
-    expect(source.match(/^export interface /gm)).toHaveLength(85);
+    expect(source.match(/^export interface /gm)).toHaveLength(88);
     expect(source.match(/^export type /gm)).toHaveLength(38);
+  });
+
+  it("exposes only credential history, pending focus and revocation to WebViews", () => {
+    expect(Object.keys(bindings.CredentialBroker).sort()).toEqual([
+      "openPending",
+      "revoke",
+      "state",
+    ]);
+    expect(
+      Object.keys(commandTable)
+        .filter((name) => name.startsWith("credential_broker_"))
+        .sort(),
+    ).toEqual([
+      "credential_broker_open_pending",
+      "credential_broker_revoke",
+      "credential_broker_state",
+    ]);
+  });
+
+  it("passes the one-time download source and leaves normal retries on the saved source", async () => {
+    for (const source of ["download_site", "github"] as const) {
+      send.mockResolvedValueOnce(browserUpdateSnapshot());
+      await downloadAppUpdate(source);
+      expect(send).toHaveBeenLastCalledWith(
+        "Release.DownloadAppUpdate",
+        source,
+      );
+    }
+    send.mockResolvedValueOnce(browserUpdateSnapshot());
+    await downloadAppUpdate();
+    expect(send).toHaveBeenLastCalledWith("Release.DownloadAppUpdate", null);
   });
 
   it("passes the selected role and client scope to the native connection handler", () => {
@@ -59,6 +92,33 @@ describe("desktop client compatibility", () => {
     };
     commandTable.acp_relay_client({ request });
     expect(send).toHaveBeenLastCalledWith("AgentTools.RelayClient", request);
+  });
+
+  it("passes the selected IP separately from the local preview session", () => {
+    const request = {
+      tokenId: "token_01",
+      client: "claude",
+      action: "write",
+      models: {},
+      inferenceUrl: "http://localhost:18317",
+    };
+    for (const ip of [undefined, "192.168.1.20"]) {
+      commandTable.preview_client_config_changes({
+        ...request,
+        network_ip: ip,
+      });
+      expect(send).toHaveBeenLastCalledWith(
+        "Clients.PreviewClientConfigChanges",
+        request.tokenId,
+        "claude",
+        null,
+        null,
+        "write",
+        {},
+        request.inferenceUrl,
+        ip ?? "",
+      );
+    }
   });
 
   it("preserves every event, including the private resize subscription", () => {

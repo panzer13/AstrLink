@@ -1,5 +1,6 @@
 import {
   AgentTools,
+  CredentialBroker,
   LocalClients,
   LocalImport,
   ProviderImport,
@@ -17,6 +18,11 @@ import type { CommandTable } from "./types";
 // provider imports, local client updates and service terminals. Optional
 // arguments the frontend leaves out arrive as null.
 export const agentsCommands = {
+  credential_broker_open_pending: () => CredentialBroker.openPending(),
+  credential_broker_revoke: (a: { id: string }) =>
+    CredentialBroker.revoke(a.id),
+  credential_broker_state: () => CredentialBroker.state(),
+
   agent_debug_status: () => AgentTools.agentDebugStatus(),
   pick_relay_executable: () => AgentTools.pickRelayExecutable(),
   acp_relay_status: () => AgentTools.relayStatus(),

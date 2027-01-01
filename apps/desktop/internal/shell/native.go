@@ -40,31 +40,41 @@ type NativeWindowOptions struct {
 	Width, Height          int
 	MinWidth, MinHeight    int
 	AlwaysOnTop, Resizable bool
+	// On macOS the window can take keyboard input while another app stays active.
+	NonactivatingPanel bool
 }
 
 // NewNativeWindow opens a hidden, independent Go window with system chrome.
 func NewNativeWindow(label string, o NativeWindowOptions, mount NativeMount) *Surface {
-	return newSurface(label, WindowOptions{
-		Title: o.Title, Width: o.Width, Height: o.Height, MinWidth: o.MinWidth, MinHeight: o.MinHeight,
-		AlwaysOnTop: o.AlwaysOnTop,
+	return newSurface(label, surfaceOptions{
+		WindowOptions: WindowOptions{
+			Title: o.Title, Width: o.Width, Height: o.Height,
+			MinWidth: o.MinWidth, MinHeight: o.MinHeight, AlwaysOnTop: o.AlwaysOnTop,
+		},
 	}, &nativeSurface{mount: mount, open: o.open})
 }
 
 func (o NativeWindowOptions) open(cx *core.Scope, _ *Surface) *desktop.Window {
-	return desktop.OpenWindow(cx, desktop.WindowOptions{
+	opts := desktop.WindowOptions{
 		Title: o.Title, Width: core.Points(o.Width), Height: core.Points(o.Height),
 		Hidden: true, TitleBar: desktop.TitleBarDefault,
 		Constraints: desktop.WindowConstraints{
 			MinWidth: core.Points(o.MinWidth), MinHeight: core.Points(o.MinHeight), NoResize: !o.Resizable,
 		},
-	}, nil)
+	}
+	if o.NonactivatingPanel && cx.Env().OS() == core.OSMacOS {
+		if panel, ok := any(&opts).(nonactivatingWindow); ok {
+			panel.SetNonactivatingPanel(true)
+		}
+	}
+	return desktop.OpenWindow(cx, opts, nil)
 }
 
 // NewNativePanel opens a hidden Go view tree without a WebView or bridge.
 func NewNativePanel(label string, o NativePanelOptions, mount NativeMount) *Surface {
-	return newSurface(label, WindowOptions{
-		Panel: true, Width: o.Width, Height: o.Height, Transparent: o.Transparent,
-		Tray: o.Tray, Gap: o.Gap,
+	return newSurface(label, surfaceOptions{
+		WindowOptions: WindowOptions{Width: o.Width, Height: o.Height},
+		Panel:         true, Transparent: o.Transparent, Tray: o.Tray, Gap: o.Gap,
 	}, &nativeSurface{mount: mount, open: o.open, fitContent: o.FitContent})
 }
 
@@ -89,9 +99,12 @@ func (o NativePanelOptions) open(cx *core.Scope, s *Surface) *desktop.Window {
 // The mount can track desktop.Transparent(cx) and set pointer routing on cx.
 func NewNativeOverlay(label string, o NativeOverlayOptions, mount NativeMount) *Surface {
 	b := o.Bounds
-	return newSurface(label, WindowOptions{
-		X: b.X, Y: b.Y, Width: b.Width, Height: b.Height, Positioned: true,
-		Panel: true, Transparent: true, NoActivate: true, AlwaysOnTop: o.AlwaysOnTop,
+	return newSurface(label, surfaceOptions{
+		WindowOptions: WindowOptions{
+			X: b.X, Y: b.Y, Width: b.Width, Height: b.Height,
+			Positioned: true, AlwaysOnTop: o.AlwaysOnTop,
+		},
+		Panel: true, Transparent: true, NoActivate: true,
 	}, &nativeSurface{mount: mount, open: o.open})
 }
 

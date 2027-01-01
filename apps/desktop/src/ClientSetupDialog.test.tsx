@@ -501,6 +501,131 @@ describe("ClientSetupDialog", () => {
     await settle();
   };
 
+  it("keeps Claude Code's 1M switch through autofill, preview and writing", async () => {
+    bridgeMocks.listServices.mockResolvedValue({
+      items: [
+        {
+          ...gateway,
+          models: [
+            "claude-sonnet-4-6",
+            "claude-sonnet-5[1M]",
+            "claude-opus-5-5",
+            "claude-haiku-4-5",
+            "claude-fable-5-2",
+          ],
+        },
+      ],
+    });
+    bridgeMocks.getClientConfigStatus.mockResolvedValue(
+      overview({
+        claude: ours("configured", {
+          model: "claude-sonnet-4-6[1m]",
+          claude1m: true,
+          subagentModel: "claude-opus-5-5",
+        }),
+      }),
+    );
+    await renderDialog();
+    await open("claude");
+    expect(row("claude").textContent).not.toContain("已停用");
+    const toggle = () =>
+      pane().querySelector<HTMLButtonElement>("#client-setup-claude-1m")!;
+    const model = () =>
+      pane().querySelector<HTMLInputElement>("#client-setup-model")!.value;
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    expect(model()).toBe("claude-sonnet-4-6[1m]");
+    await click(toggle());
+    expect(model()).toBe("claude-sonnet-4-6");
+    await click(button("改动"));
+    expect(
+      bridgeMocks.previewClientConfigChanges.mock.lastCall?.[0].models,
+    ).not.toHaveProperty("claude1m");
+    await click(button("设置"));
+    await click(toggle());
+    await click(button("按名称自动填写"));
+    await open("codex");
+    expect(pane().querySelector("#client-setup-claude-1m")).toBeNull();
+    await open("claude");
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    const expected = {
+      claude1m: true,
+      model: "claude-sonnet-4-6",
+      sonnetModel: "claude-sonnet-4-6",
+      opusModel: "claude-opus-5-5",
+      haikuModel: "claude-haiku-4-5",
+      fableModel: "claude-fable-5-2",
+      subagentModel: "claude-opus-5-5",
+    };
+    await click(button("改动"));
+    expect(
+      bridgeMocks.previewClientConfigChanges.mock.lastCall?.[0].models,
+    ).toEqual(expected);
+    await click(button("写入 1 个客户端"));
+    expect(lastItems()[0].models).toEqual(expected);
+  });
+
+  it("sets up Claude Desktop separately with Claude models, a local URL and no CLI options", async () => {
+    const entry: ClientCatalogEntry = {
+      id: "claude_desktop",
+      name: "Claude Desktop",
+      kind: "file",
+      targets: [],
+      protocols: ["anthropic.messages"],
+      list: true,
+    };
+    bridgeMocks.getClientCatalog.mockResolvedValue({
+      clients: [...builtinEntries, entry],
+    });
+    const state = overview();
+    const dir = "/Users/me/.config/Claude-3p";
+    state.clients.push({
+      ...place("claude"),
+      client: entry.id,
+      dir,
+      paths: [
+        `${dir}/configLibrary/profile.json`,
+        `${dir}/configLibrary/_meta.json`,
+        `${dir}/claude_desktop_config.json`,
+        "/Users/me/.config/Claude/claude_desktop_config.json",
+      ],
+      exists: [false, false, false, true],
+    });
+    state.network_addresses = [{ interface: "en0", ip: "192.168.0.1" }];
+    bridgeMocks.getClientConfigStatus.mockResolvedValue(state);
+    await renderDialog();
+    await open(entry.id);
+    await click(box("Claude Desktop"));
+    expect(checked("Claude Code")).toBe("false");
+    expect(pane().textContent).toContain("独立的会话列表");
+    expect(pane().querySelector("#client-setup-claude-1m")).toBeNull();
+    expect(pane().querySelector("#client-setup-address")).toBeNull();
+    expect(pane().textContent).not.toContain("gpt-5.6");
+    const paths = button("4 个配置文件");
+    expect(pane().textContent).not.toContain("_meta.json");
+    await click(paths);
+    expect(document.body.textContent).toContain("configLibrary/_meta.json");
+    await click(paths);
+    await settleClosedLayer();
+    const expected = {
+      model: "claude-sonnet-5",
+      models: ["claude-sonnet-5", "claude-opus-5-5"],
+    };
+    await click(button("改动"));
+    expect(
+      bridgeMocks.previewClientConfigChanges.mock.lastCall?.[0].models,
+    ).toEqual(expected);
+    await click(button("写入 1 个客户端"));
+    expect(lastItems()).toEqual([
+      {
+        client: entry.id,
+        wsl: null,
+        target: null,
+        action: "write",
+        models: expected,
+      },
+    ]);
+  });
+
   it("lists every client and checks only what this token configures", async () => {
     bridgeMocks.getClientConfigStatus.mockResolvedValue(
       overview({
@@ -613,7 +738,7 @@ describe("ClientSetupDialog", () => {
         target: null,
         action: "write",
         models: {
-          defaultProtocol: "openai.responses",
+          defaultProtocol: "anthropic.messages",
           model: "claude-sonnet-5",
           models: [
             "claude-sonnet-5",
@@ -651,6 +776,118 @@ describe("ClientSetupDialog", () => {
     );
     await click(button("完成"));
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("keeps each address through preview, confirmation and a failed-item retry", async () => {
+    const local = "http://localhost:18317";
+    const ip = "fd00::12";
+    bridgeMocks.getClientConfigStatus.mockResolvedValue(
+      overview(
+        {
+          claude: { state: "configured", token_id: otherToken.id },
+          codex: ours("configured", { model: "gpt-5.6" }),
+          gemini: {
+            ...ours("configured", { model: "claude-sonnet-5" }),
+            network_ip: "10.1.2.3",
+          },
+        },
+        {
+          network_addresses: [
+            { interface: "en0", ip: "10.1.2.3" },
+            { interface: "utun3", ip },
+          ],
+        },
+      ),
+    );
+    bridgeMocks.applyClientConfigs
+      .mockResolvedValueOnce({
+        status: "needs_confirmation",
+        items: [
+          {
+            client: "claude",
+            wsl: null,
+            target: null,
+            dir: "/Users/me/.claude",
+            remove: false,
+            keys: [],
+            gateway: null,
+            token_id: otherToken.id,
+          },
+        ],
+      })
+      .mockImplementationOnce(async ({ items }) =>
+        done(items, { claude: "write failed" }),
+      );
+    await renderDialog({ inferenceURL: local });
+    await open("gemini");
+    expect(
+      pane().querySelector("#client-setup-address")?.textContent,
+    ).toContain("http://10.1.2.3:18317");
+    await open("claude");
+    const trigger = pane().querySelector<HTMLElement>("#client-setup-address")!;
+    expect(trigger.textContent).toContain(local);
+    await chooseOption(trigger, "http://[fd00::12]:18317");
+    expect(trigger.textContent).toContain("utun3");
+    expect(pane().textContent).toContain("仅同步到可信设备");
+    await click(button("改动"));
+    expect(bridgeMocks.previewClientConfigChanges).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        client: "claude",
+        inferenceUrl: local,
+        network_ip: ip,
+      }),
+    );
+    await click(button("写入 3 个客户端"));
+    const items = lastItems();
+    expect(items.map(({ client, network_ip }) => [client, network_ip])).toEqual(
+      [
+        ["claude", ip],
+        ["codex", undefined],
+        ["gemini", "10.1.2.3"],
+      ],
+    );
+    await click(button("改用并写入", confirmation()!));
+    await settleClosedLayer();
+    expect(bridgeMocks.applyClientConfigs).toHaveBeenLastCalledWith({
+      tokenId: token.id,
+      inferenceUrl: local,
+      items,
+      confirmed: true,
+    });
+    await click(button("重新写入 Claude Code"));
+    expect(lastItems()).toEqual([items[0]]);
+  });
+
+  it("leaves an unavailable address untouched until explicitly replaced", async () => {
+    bridgeMocks.getClientConfigStatus.mockResolvedValue(
+      overview({
+        claude: {
+          ...ours("outdated"),
+          network_ip: "10.1.2.3",
+          notes: ["network_unavailable"],
+        },
+        codex: ours("configured", { model: "gpt-5.6" }),
+      }),
+    );
+    await renderDialog();
+    await open("codex");
+    expect(pane().querySelector("#client-setup-address")).toBeNull();
+    await open("claude");
+    expect(checked("Claude Code")).toBe("false");
+    expect(row("claude").textContent).toContain("地址不可用");
+    const trigger = pane().querySelector<HTMLElement>("#client-setup-address")!;
+    expect(trigger.textContent).toContain("10.1.2.3");
+    expect(pane().textContent).toContain("原配置会保留");
+    await click(box("Claude Code"));
+    expect(button("写入 2 个客户端").disabled).toBe(true);
+    await click(box("Claude Code"));
+    expect(button("写入 1 个客户端").disabled).toBe(false);
+    expect(dialog().textContent).not.toContain("将移除");
+    await chooseOption(trigger, "http://127.0.0.1:8317");
+    expect(button("写入 2 个客户端").disabled).toBe(false);
+    await click(button("写入 2 个客户端"));
+    expect(lastItems()[0]).toMatchObject({ client: "claude", action: "write" });
+    expect(lastItems()[0]).not.toHaveProperty("network_ip");
   });
 
   it("confirms every replaced setting in one dialog before writing", async () => {
@@ -1115,6 +1352,30 @@ describe("ClientSetupDialog", () => {
     );
   });
 
+  it("enables the Claude Code route using the base ID while keeping the 1M variant in the config", async () => {
+    const service = { ...chatOnly, models: ["claude-opus-4-6"] };
+    bridgeMocks.listServices.mockResolvedValue({ items: [service] });
+    bridgeMocks.getService.mockResolvedValue({ service, etag: '"latest"' });
+    bridgeMocks.updateService.mockImplementation(async (_id, _etag, patch) => ({
+      service: { ...service, ...patch },
+      etag: '"updated"',
+    }));
+    await renderDialog({ conversionEngine: engine });
+    await open("claude");
+    await click(box("Claude Code"));
+    await setInput("#client-setup-model", "claude-opus-4-6[1m]");
+    await setInput("#client-setup-opusModel", "");
+    expect(pane().textContent).toContain(
+      "Chat provider 尚未开启 Anthropic Messages 入口",
+    );
+    await click(button("写入 1 个客户端"));
+    expect(bridgeMocks.updateService).toHaveBeenCalledOnce();
+    expect(lastItems()[0].models).toEqual({
+      model: "claude-opus-4-6[1m]",
+      claude1m: true,
+    });
+  });
+
   it("enables a missing entry once per provider before writing", async () => {
     const fresh = {
       ...chatOnly,
@@ -1504,37 +1765,122 @@ describe("ClientSetupDialog", () => {
     },
   );
 
-  it("lets the user reduce an oversized Pi config to 500 models and write it", async () => {
-    const models = Array.from({ length: 501 }, (_, i) => `model-${i}`);
+  it("lets a narrow model editor reopen the client list without clearing the selection", async () => {
+    await renderDialog();
+    await open("opencode");
+    const toggle = () =>
+      pane().querySelector<HTMLButtonElement>(
+        'button[aria-controls="client-setup-clients"]',
+      );
+    expect(toggle()).toBeNull();
+    await click(box("OpenCode"));
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    await click(toggle()!);
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+    await open("opencode");
+    expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+    expect(checked("OpenCode")).toBe("true");
+  });
+
+  it.each(["pi", "opencode"])(
+    "lets the user reduce an oversized %s config to 500 models and write it",
+    async (client) => {
+      const models = Array.from({ length: 501 }, (_, i) => `model-${i}`);
+      bridgeMocks.listServices.mockResolvedValue({
+        items: [{ ...gateway, models }],
+      });
+      bridgeMocks.getClientConfigStatus.mockResolvedValue(
+        overview({
+          [client]: ours("configured", { model: models[0], models }),
+        }),
+      );
+      await renderDialog();
+      await open(client);
+      expect(button("写入 1 个客户端").disabled).toBe(true);
+      expect(pane().textContent).toContain("最多可选 500 个模型，含默认模型");
+      if (client === "pi") await click(button("501 个模型", pane()));
+      const last = [...document.querySelectorAll("label")].find((label) =>
+        label.textContent?.includes("model-500"),
+      )!;
+      await click(last.querySelector<HTMLElement>('[role="checkbox"]')!);
+      if (client === "pi") {
+        await click(button("500 个模型", pane()));
+        await settleClosedLayer();
+      }
+      expect(pane().textContent).not.toContain("最多可选 500 个模型");
+      await click(button("写入 1 个客户端"));
+      expect(lastItems()[0].models?.models).toEqual(models.slice(0, 500));
+    },
+  );
+
+  it("follows Pi's default model on New API until the user chooses a protocol", async () => {
+    const models = ["gemini-4-argon", "claude-sonnet-5", "gpt-5.6"];
     bridgeMocks.listServices.mockResolvedValue({
-      items: [{ ...gateway, models }],
+      items: [{ ...gateway, kind: "newapi", models }],
     });
+    pricingMocks.getOfficialModelLimits.mockResolvedValue({
+      contextTokens: 1048576,
+      outputTokens: 65536,
+    });
+    await renderDialog({ conversionEngine: engine });
+    await open("pi");
+    await click(box("Pi"));
+    const protocol = () =>
+      pane().querySelector<HTMLElement>("#client-setup-pi-protocol")!;
+    expect(
+      pane().querySelector<HTMLInputElement>("#client-setup-model")!.value,
+    ).toBe("gemini-4-argon");
+    expect(protocol().textContent).toBe("Gemini Generate Content");
+    await click(button("改动"));
+    expect(
+      bridgeMocks.previewClientConfigChanges.mock.lastCall?.[0].models,
+    ).toMatchObject({
+      model: "gemini-4-argon",
+      defaultProtocol: "google.generate_content",
+    });
+    await click(button("设置"));
+    await setInput("#client-setup-model", "claude-sonnet-5");
+    expect(protocol().textContent).toBe("Anthropic Messages");
+    await setInput("#client-setup-model", "gpt-5.6");
+    expect(protocol().textContent).toBe("OpenAI Responses");
+    await chooseOption(protocol(), "OpenAI Chat Completions");
+    await setInput("#client-setup-model", "gemini-4-argon");
+    expect(protocol().textContent).toBe("OpenAI Chat Completions");
+    await click(button("写入 1 个客户端"));
+    expect(lastItems()[0].models).toMatchObject({
+      model: "gemini-4-argon",
+      defaultProtocol: "openai.chat",
+    });
+    expect(bridgeMocks.updateService).not.toHaveBeenCalled();
+  });
+
+  it("keeps Pi's saved protocol when another model has a different native entry", async () => {
     bridgeMocks.getClientConfigStatus.mockResolvedValue(
-      overview({ pi: ours("configured", { model: models[0], models }) }),
+      overview({
+        pi: ours("configured", {
+          model: "claude-sonnet-5",
+          defaultProtocol: "openai.chat",
+          modelProtocols: { "vendor/glm-5": "openai.responses" },
+        }),
+      }),
     );
     await renderDialog();
     await open("pi");
-    expect(button("写入 1 个客户端").disabled).toBe(true);
-    expect(pane().textContent).toContain("最多可选 500 个模型，含默认模型");
-    await click(button("501 个模型", pane()));
-    const last = [...document.querySelectorAll("label")].find((label) =>
-      label.textContent?.includes("model-500"),
-    )!;
-    await click(last.querySelector<HTMLElement>('[role="checkbox"]')!);
-    await click(button("500 个模型", pane()));
-    await settleClosedLayer();
+    await setInput("#client-setup-model", "gpt-5.6");
     await click(button("写入 1 个客户端"));
-    expect(lastItems()[0].models?.models).toEqual(models.slice(0, 500));
+    expect(lastItems()[0].models).toMatchObject({
+      model: "gpt-5.6",
+      defaultProtocol: "openai.chat",
+      modelProtocols: { "vendor/glm-5": "openai.responses" },
+    });
   });
 
-  it("starts a new Pi config with the models its chosen entry can serve", async () => {
+  it("starts Pi on a Chat-only provider without first requiring Responses", async () => {
     bridgeMocks.listServices.mockResolvedValue({ items: [chatOnly] });
     await renderDialog();
     await open("pi");
     await click(box("Pi"));
-    expect(button("0 个模型", pane())).toBeTruthy();
-    await chooseOption(
-      pane().querySelector("#client-setup-pi-protocol")!,
+    expect(pane().querySelector("#client-setup-pi-protocol")?.textContent).toBe(
       "OpenAI Chat Completions",
     );
     expect(button("2 个模型", pane())).toBeTruthy();
@@ -1708,6 +2054,77 @@ describe("ClientSetupDialog", () => {
     });
     const later = bridgeMocks.getCodexModelReasoning.mock.calls.slice(before);
     expect(later.map((call) => call[2])).toEqual([["typed-model"]]);
+  });
+
+  it("keeps Pi limits scoped to the current token and entry even when an older lookup resolves last", async () => {
+    const model = "same-model";
+    bridgeMocks.getClientConfigStatus.mockResolvedValue(
+      overview({
+        pi: ours("configured", { model, defaultProtocol: "openai.responses" }),
+      }),
+    );
+    bridgeMocks.listServices.mockResolvedValue({
+      items: [
+        {
+          ...gateway,
+          models: [model],
+          capabilities: [
+            { protocol: "openai.responses", mode: "native", streaming: true },
+            { protocol: "openai.chat", mode: "native", streaming: true },
+          ],
+        },
+      ],
+    });
+    let finish!: (value: {
+      contextTokens: number;
+      outputTokens: number;
+    }) => void;
+    const late = new Promise<{ contextTokens: number; outputTokens: number }>(
+      (resolve) => {
+        finish = resolve;
+      },
+    );
+    pricingMocks.getOfficialModelLimits.mockImplementation(
+      async (id, route) => {
+        if (id !== model) return null;
+        if (route.tokenId === otherToken.id)
+          return { contextTokens: 98000, outputTokens: 5000 };
+        if (route.protocol === "openai.responses") return late;
+        return { contextTokens: 32000, outputTokens: 2000 };
+      },
+    );
+    await renderDialog();
+    await open("pi");
+    const field = () =>
+      pane().querySelector<HTMLInputElement>("#client-setup-contextWindow")!
+        .value;
+    const protocol = pane().querySelector<HTMLElement>(
+      "#client-setup-pi-protocol",
+    )!;
+    await chooseOption(protocol, "OpenAI Chat Completions");
+    expect(pricingMocks.getOfficialModelLimits).toHaveBeenCalledWith(model, {
+      tokenId: token.id,
+      protocol: "openai.responses",
+      streaming: true,
+    });
+    expect(field()).toBe("32000");
+    await chooseOption(
+      document.querySelector<HTMLElement>("#client-setup-token")!,
+      "家里",
+    );
+    expect(pricingMocks.getOfficialModelLimits).toHaveBeenCalledWith(model, {
+      tokenId: otherToken.id,
+      protocol: "openai.chat",
+      streaming: true,
+    });
+    await act(async () => {
+      finish({ contextTokens: 10000, outputTokens: 1000 });
+      await late;
+    });
+    expect(field()).toBe("98000");
+    await click(box("Pi"));
+    await click(button("写入 1 个客户端"));
+    expect(lastItems()[0].models).not.toHaveProperty("contextWindow");
   });
 
   it("fills Pi's limits from the official model and writes what the user keeps", async () => {
@@ -2038,6 +2455,55 @@ describe("ClientSetupDialog", () => {
       ]);
     });
 
+    it("writes the Droid catalog and saved protocols into the WorkBuddy config", async () => {
+      bridgeMocks.getClientCatalog.mockResolvedValue({
+        clients: [...builtinEntries, workbuddy],
+      });
+      bridgeMocks.getClientConfigStatus.mockResolvedValue({
+        ...overview(missingSix),
+        clients: [...overview(missingSix).clients, targetPlace("cn")],
+      });
+      bridgeMocks.listServices.mockResolvedValue({
+        items: [
+          {
+            ...gateway,
+            kind: "droid_subscription",
+            subscription: { provider: "factory_droid", status: "connected" },
+            models: [
+              "beam-1.0",
+              "deepseek-v4.1-flash-1214",
+              "muse-spark-1.3",
+              "ergo-1.0",
+              "grok-4.7",
+            ],
+            model_protocols: [
+              {
+                model: "deepseek-v4.1-flash-1214",
+                protocol: "openai.responses",
+              },
+            ],
+          },
+        ],
+      });
+      await renderDialog();
+      await click(box("WorkBuddy"));
+      await click(button("写入 1 个客户端"));
+      expect(lastItems()).toMatchObject([
+        {
+          client: "workbuddy",
+          models: {
+            modelProtocols: {
+              "beam-1.0": "openai.chat",
+              "deepseek-v4.1-flash-1214": "openai.responses",
+              "muse-spark-1.3": "openai.responses",
+              "ergo-1.0": "openai.responses",
+              "grok-4.7": "openai.responses",
+            },
+          },
+        },
+      ]);
+    });
+
     it("writes a client with two targets once per checked target", async () => {
       bridgeMocks.getClientCatalog.mockResolvedValue({
         clients: [...builtinEntries, workbuddy],
@@ -2101,6 +2567,7 @@ describe("ClientSetupDialog", () => {
       });
       bridgeMocks.getClientConfigStatus.mockResolvedValue({
         ...overview(missingSix),
+        network_addresses: [{ interface: "en0", ip: "192.168.1.20" }],
         clients: [
           ...overview(missingSix).clients,
           targetPlace("cn"),
@@ -2110,6 +2577,10 @@ describe("ClientSetupDialog", () => {
       await renderDialog();
       await click(box("WorkBuddy"));
       expect(row("workbuddy").textContent).toContain("未配置 · 国内版、国际版");
+      await chooseOption(
+        pane().querySelector<HTMLElement>('[aria-label="国内版 · API 地址"]')!,
+        "http://192.168.1.20:8317",
+      );
 
       await click(button("改动"));
       expect(bridgeMocks.previewClientConfigChanges).toHaveBeenCalledTimes(2);
@@ -2118,6 +2589,11 @@ describe("ClientSetupDialog", () => {
           ([request]) => request.target,
         ),
       ).toEqual(["cn", "intl"]);
+      expect(
+        bridgeMocks.previewClientConfigChanges.mock.calls.map(
+          ([request]) => request.network_ip,
+        ),
+      ).toEqual(["192.168.1.20", undefined]);
       expect(
         [...pane().querySelectorAll("section[aria-label]")].map((item) =>
           item.getAttribute("aria-label"),

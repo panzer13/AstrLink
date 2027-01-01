@@ -36,8 +36,8 @@ type Spec interface {
 	ConnectionKeys() []string
 	// CurrentModels are the models the config holds now.
 	CurrentModels(config *Config) CurrentModels
-	// DesiredKeys is every key AstrLink writes, with its value. details is
-	// what an entry for each listed model says besides its id.
+	// DesiredKeys is every key AstrLink writes, with its value. details
+	// describes the selected models for writers that use model metadata.
 	DesiredKeys(connection *Connection, details Catalog) []Setting
 	// BaseURLKey is the key holding the gateway address, which a sync
 	// rewrites.
@@ -172,6 +172,16 @@ func (c Client) DesiredKeys(connection *Connection, details Catalog) []Setting {
 	return c.spec.DesiredKeys(connection, details)
 }
 
+// SwitchedProfile returns the selector keys to leave alone when the user
+// switched away from a dedicated profile. The profile itself may still be
+// ours to remove, but should no longer receive automatic updates.
+func (c Client) SwitchedProfile(config *Config) []string {
+	if s, ok := c.spec.(interface{ SwitchedProfile(*Config) []string }); ok {
+		return s.SwitchedProfile(config)
+	}
+	return nil
+}
+
 // Kind is how AstrLink reaches the client: KindFile by default.
 func (c Client) Kind() Kind {
 	if def, ok := clientcatalog.Find(c.ID()); ok && def.Token != nil {
@@ -196,6 +206,15 @@ func (c Client) ListsModels() bool {
 		return s.ListsModels()
 	}
 	return false
+}
+
+// Most writers need model metadata exactly when they list models. A
+// single-model provider can also use limits, and some lists need only IDs.
+func (c Client) usesModelDetails() bool {
+	if s, ok := c.spec.(interface{ UsesModelDetails() bool }); ok {
+		return s.UsesModelDetails()
+	}
+	return c.ListsModels()
 }
 
 // Detected reports whether the client is installed: by default, whether
@@ -257,6 +276,17 @@ func (c Client) TakesLimits() bool {
 func (c Client) CheckModel(model string) error {
 	if s, ok := c.spec.(interface{ CheckModel(string) error }); ok {
 		return s.CheckModel(model)
+	}
+	return nil
+}
+
+// Check the gateway AstrLink is about to set, leaving previously backed
+// up endpoints free to be restored unchanged.
+func (c Client) checkOrigin(origin string) *FileError {
+	if s, ok := c.spec.(interface{ CheckOrigin(string) error }); ok {
+		if err := s.CheckOrigin(origin); err != nil {
+			return &FileError{Message: err.Error()}
+		}
 	}
 	return nil
 }

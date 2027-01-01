@@ -1025,7 +1025,7 @@ type UpstreamModelList =
       models: string[];
       protocols: ModelProtocol[];
       warnings: string[];
-      /** Whether the list is kept to flag absent models; not for a custom path. */
+      /** Whether this list can flag configured models absent from the upstream. */
       snapshot: boolean;
     }
   | { ok: false; failures: ModelListFailure[] };
@@ -1116,7 +1116,8 @@ async function fetchUpstreamModels(
     models,
     protocols,
     warnings: failures.map(modelListFailureLine),
-    snapshot: true,
+    // The bundled Droid catalog cannot tell whether an account serves a manual ID.
+    snapshot: draft.kind !== "droid_subscription",
   };
 }
 
@@ -4260,7 +4261,6 @@ export function ServiceManager({
     <>
       <ServiceModelsEditor
         key={editingServiceID ?? "create"}
-        compact={draft.kind === "vertex"}
         builtinProtocol={(model) =>
           serviceBuiltinModelProtocol(draft.kind, model)
         }
@@ -5572,7 +5572,7 @@ export function ServiceManager({
         title={view.kind === "edit" ? t("services.edit") : t("services.add")}
         titleId="service-editor-heading"
         variant="compact"
-        className="[@media(max-height:680px)]:mb-1"
+        className="[@media(max-height:680px)]:mb-1 [@media(max-height:680px)]:py-1.5"
       />
       {riskConfirm}
       {authorizationModal}
@@ -5607,7 +5607,7 @@ export function ServiceManager({
             disabled={!isReady || saving || fetchingOnSave}
           >
             <Tabs
-              className="min-h-0 flex-1 gap-3"
+              className="min-h-0 flex-1 gap-3 [@media(max-height:680px)]:gap-2"
               onValueChange={(value) => setEditorTab(value as EditorTab)}
               value={editorTab}
             >

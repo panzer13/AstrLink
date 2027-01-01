@@ -429,8 +429,9 @@ func (p *panel) step(dt time.Duration) {
 	f, actions := p.engine.Step(dt, p.cx.WallTime())
 	p.signal.Set(f) // Signal equality compares only RenderKey.
 	p.frame = f
-	m := p.engine.Memo()
-	p.latest.Store(&m)
+	if snapshot := p.engine.TakeMemoSnapshot(); snapshot != nil {
+		p.latest.Store(snapshot)
+	}
 	for _, a := range actions {
 		switch a.Kind {
 		case scene.ActionSetPointerMode:

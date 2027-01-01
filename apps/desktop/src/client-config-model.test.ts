@@ -108,6 +108,32 @@ function inWSL(name: string) {
 }
 
 describe("client-config status parsing", () => {
+  it("accepts an address per place including a previously selected interface that disappeared", () => {
+    const value = {
+      clients: statuses({
+        codex: {
+          state: "outdated",
+          token_id: "token_01",
+          network_ip: "fd00::10",
+          notes: ["network_unavailable"],
+        },
+      }),
+      network_addresses: [{ interface: "en0", ip: "192.168.1.20" }],
+      wsl_unchecked: [],
+      wsl_localhost: false,
+      installed: [],
+    };
+    expect(parseClientConfigOverview(value, catalog)).toEqual(value);
+    expect(() =>
+      parseClientConfigOverview(
+        { ...value, network_addresses: [{ ip: "10.0.0.3" }] },
+        catalog,
+      ),
+    ).toThrow();
+    expect(() =>
+      parseStatuses(statuses({ claude: { network_ip: "ip\nvalue" } })),
+    ).toThrow();
+  });
   it("accepts this computer's six clients, then each WSL home's", () => {
     const value = {
       clients: [...statuses(), ...inWSL("Ubuntu"), ...inWSL("Debian")],
@@ -130,25 +156,28 @@ describe("client-config status parsing", () => {
     }
   });
 
-  it("opens all clients when a previous Pi write added a separate default to 500 models", () => {
-    const models = [
-      "default",
-      ...Array.from({ length: 500 }, (_, i) => `m${i}`),
-    ];
-    const items = parseStatuses(
-      statuses({
-        pi: {
-          state: "configured",
-          token_id: "token_01",
-          models: { model: "default", models },
-        },
-      }),
-    );
-    expect(items).toHaveLength(6);
-    expect(items.find((item) => item.client === "pi")?.models.models).toEqual(
-      models,
-    );
-  });
+  it.each(["pi", "opencode", "openclaw"])(
+    "opens all clients when a previous %s write added a separate default to 500 models",
+    (client) => {
+      const models = [
+        "default",
+        ...Array.from({ length: 500 }, (_, i) => `m${i}`),
+      ];
+      const items = parseStatuses(
+        statuses({
+          [client]: {
+            state: "configured",
+            token_id: "token_01",
+            models: { model: "default", models },
+          },
+        }),
+      );
+      expect(items).toHaveLength(6);
+      expect(
+        items.find((item) => item.client === client)?.models.models,
+      ).toEqual(models);
+    },
+  );
 
   it("accepts the models each client takes", () => {
     const parsed = parseStatuses(
@@ -230,7 +259,7 @@ describe("client-config status parsing", () => {
     ["a state CC Switch once had", { state: "cc_switch" }],
     ["models that are not an object", { models: ["gpt-5"] }],
     ["a tier outside Claude Code", { models: { opusModel: "x" } }],
-
+    ["a disabled Claude-only flag on Codex", { models: { claude1m: false } }],
     ["a malformed effort", { models: { reasoningEffort: "x-high" } }],
     ["a limit outside Pi", { models: { maxTokens: 1 } }],
     ["an empty model", { models: { model: "" } }],
@@ -870,6 +899,32 @@ describe("missing models", () => {
     // Unknown until the catalog loads; another token's config is not ours.
     expect(configAttention(config, "token_01", null)).toBeNull();
     expect(configAttention(config, "token_02", available)).toBeNull();
+  });
+
+  it("matches Claude Code context variants against gateway IDs only for Claude Code", () => {
+    const [config] = parseStatuses(
+      statuses({
+        claude: {
+          state: "configured",
+          token_id: "token_01",
+          models: {
+            model: "a[1m]",
+            sonnetModel: "a[1M]",
+            subagentModel: "alias[1m]",
+            claude1m: true,
+          },
+        },
+      }),
+    );
+    const available = availableModels(services, redirects);
+    expect(config.models.claude1m).toBe(true);
+    expect(configAttention(config, "token_01", available)).toBeNull();
+    expect(
+      missingModels({ client: "codex", models: { model: "a[1m]" } }, available),
+    ).toEqual(["a[1m]"]);
+    expect(() =>
+      parseStatuses(statuses({ codex: { models: { claude1m: true } } })),
+    ).toThrow();
   });
 
   it("reads a config set up by hand with its token, which needs nothing", () => {

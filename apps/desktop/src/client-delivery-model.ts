@@ -1,5 +1,6 @@
 import {
   availableModels,
+  gatewayModelId,
   maxPiLimit,
   maxListModels,
   type BuiltinClient,
@@ -18,12 +19,12 @@ import {
 } from "./failure-policy-model";
 import {
   bestConversionTarget,
-  serviceBuiltinModelProtocol,
+  serviceModelProtocol,
   type Service,
 } from "./service-model";
 
 /**
- * The protocol each of the first six clients sends, for their manual
+ * The protocol each of the six built-in clients sends, for their manual
  * snippets. The dialog reads every client's protocols from the catalog.
  */
 export const builtinClientProtocols: Record<BuiltinClient, string> = {
@@ -91,8 +92,7 @@ export function supportsEntry(
   );
 }
 
-/** Pi streams every request. A model's upstream format takes precedence over
- * the entry's conversion, just as it does in the gateway resolver. */
+/** A streaming client needs a compatible route even during conversion. */
 function supportsStreamingModel(
   service: Service,
   model: string,
@@ -100,9 +100,7 @@ function supportsStreamingModel(
   engine: ConversionEngineCapability | null | undefined,
 ): boolean {
   if (!serviceUsable(service)) return false;
-  const pinned =
-    service.model_protocols?.find((row) => row.model === model)?.protocol ??
-    serviceBuiltinModelProtocol(service.kind, model);
+  const pinned = serviceModelProtocol(service, model);
   const reaches = (target: string) =>
     target === protocol ||
     Boolean(
@@ -134,9 +132,31 @@ function routedModel(catalog: ModelCatalog, model: string): string {
 }
 
 /**
- * The service a model reaches through this entry, preferring one that takes
- * the entry already so the existing route is kept.
+ * The service and upstream ID a model reaches through this entry, preferring
+ * one that takes the entry already so the existing route is kept.
  */
+function modelRoute(
+  catalog: ModelCatalog,
+  modelID: string,
+  protocol: string,
+  engine: ConversionEngineCapability | null | undefined,
+  streaming: boolean,
+) {
+  const model = routedModel(catalog, modelID);
+  let fallback: { service: Service; upstream: string } | undefined;
+  for (const service of catalog.services) {
+    const upstream = providerModel(service, model);
+    if (upstream === undefined) continue;
+    const supported = streaming
+      ? supportsStreamingModel(service, upstream, protocol, engine)
+      : supportsEntry(service, protocol, engine);
+    if (!supported) continue;
+    if (hasEntry(service, protocol)) return { service, upstream };
+    fallback ??= { service, upstream };
+  }
+  return fallback;
+}
+
 export function modelService(
   catalog: ModelCatalog,
   modelID: string,
@@ -144,19 +164,7 @@ export function modelService(
   engine: ConversionEngineCapability | null | undefined,
   streaming = false,
 ): Service | undefined {
-  const model = routedModel(catalog, modelID);
-  const candidates = catalog.services.filter((service) => {
-    const upstream = providerModel(service, model);
-    return (
-      upstream !== undefined &&
-      (streaming
-        ? supportsStreamingModel(service, upstream, protocol, engine)
-        : supportsEntry(service, protocol, engine))
-    );
-  });
-  return (
-    candidates.find((service) => hasEntry(service, protocol)) ?? candidates[0]
-  );
+  return modelRoute(catalog, modelID, protocol, engine, streaming)?.service;
 }
 
 /** The entry a model needs enabled before a client can use it. */
@@ -209,9 +217,43 @@ export function modelCandidates(
   ];
 }
 
-/** The protocol a model family speaks natively, if it has one. */
-function familyProtocol(model: string): string | undefined {
+export function clientNeedsStreaming(client: ClientConfigClient) {
+  return client === "pi" || client === "claude_desktop";
+}
+
+/** Desktop discovers Claude IDs. Aliases can still be entered explicitly. */
+export function clientCandidates(
+  catalog: ModelCatalog,
+  entry: Pick<ClientCatalogEntry, "id" | "protocols">,
+  engine: ConversionEngineCapability | null | undefined,
+) {
+  const ids = modelCandidates(
+    catalog,
+    entry.protocols,
+    engine,
+    clientNeedsStreaming(entry.id),
+  );
+  // Claude Code strips [1m] before routing. A suffixed catalog entry
+  // alone cannot serve the base ID, or opt the user in during auto-fill.
+  if (entry.id !== "claude" && entry.id !== "claude_desktop") return ids;
+  return ids.filter(
+    (id) =>
+      !/\[1m\]$/i.test(id) &&
+      (entry.id === "claude" ||
+        /\bclaude[-.](sonnet|opus|haiku|fable)\b/i.test(id)),
+  );
+}
+
+/** On a multi-protocol gateway such as New API, use the model's family. */
+function familyProtocol(
+  model: string,
+  kind?: Service["kind"],
+): string | undefined {
+  if (kind === "gemini") return "google.generate_content";
+  if (kind === "anthropic") return "anthropic.messages";
+  if (kind === "openai") return "openai.responses";
   const name = model.toLowerCase().split("/").pop() ?? "";
+  if (/^gemini\b/.test(name)) return "google.generate_content";
   if (/^claude\b/.test(name)) return "anthropic.messages";
   if (/^(gpt|o\d)\b/.test(name) || name.startsWith("codex")) {
     return "openai.responses";
@@ -222,35 +264,47 @@ function familyProtocol(model: string): string | undefined {
 /**
  * The protocol to write a model with, for a client that takes several: one
  * the gateway serves the model with natively, else one it takes already,
- * else one it can enable. Ties go to the model family's own protocol
- * (Anthropic for Claude, Responses for GPT), then OpenAI Chat, then the
- * client's order.
+ * else one it can enable. Ties go to the model family's own protocol, then
+ * OpenAI Chat, then the client's order.
  */
 export function modelProtocol(
   catalog: ModelCatalog,
   model: string,
   protocols: readonly string[],
   engine: ConversionEngineCapability | null | undefined,
+  streaming = false,
 ): string {
   const id = model.trim();
-  const preferred = [familyProtocol(id), "openai.chat", ...protocols].filter(
-    (protocol, index, all): protocol is string =>
-      protocol !== undefined &&
-      protocols.includes(protocol) &&
-      all.indexOf(protocol) === index,
-  );
-  const rank = (protocol: string) => {
-    if (!protocolCarries(protocol, id)) return 4;
-    const service = modelService(catalog, id, protocol, engine);
-    if (!service) return 3;
-    const row = service.capabilities.find((item) => item.protocol === protocol);
-    return !row ? 2 : row.convert_to ? 1 : 0;
-  };
-  let best = preferred[0] ?? protocols[0] ?? "openai.chat";
-  for (const protocol of preferred) {
-    if (rank(protocol) < rank(best)) best = protocol;
-  }
-  return best;
+  if (!id) return protocols[0] ?? "openai.chat";
+  const choices = protocols
+    .filter((protocol) => protocolCarries(protocol, id))
+    .map((protocol) => {
+      const route = modelRoute(catalog, id, protocol, engine, streaming);
+      const row = route?.service.capabilities.find(
+        (item) => item.protocol === protocol,
+      );
+      // Droid's three native entry protocols share a single wire per model,
+      // including for clients that do not require streaming.
+      const useUpstream =
+        route && (streaming || route.service.kind === "droid_subscription");
+      const pinned = useUpstream
+        ? serviceModelProtocol(route.service, route.upstream)
+        : undefined;
+      const target = pinned ?? row?.convert_to ?? protocol;
+      const preferred = useUpstream
+        ? (pinned ??
+          familyProtocol(route.upstream, route.service.kind) ??
+          familyProtocol(id))
+        : familyProtocol(id);
+      return {
+        protocol,
+        rank: !route ? 3 : !row ? 2 : target !== protocol ? 1 : 0,
+        preference:
+          protocol === preferred ? 0 : protocol === "openai.chat" ? 1 : 2,
+      };
+    });
+  choices.sort((a, b) => a.rank - b.rank || a.preference - b.preference);
+  return choices[0]?.protocol ?? protocols[0] ?? "openai.chat";
 }
 
 type ClaudeFamily = "haiku" | "sonnet" | "opus" | "fable";
@@ -304,15 +358,20 @@ export function newestModel(
 /** Claude Code's tiers filled with each family's newest model. */
 export function autoFillClaude(
   candidates: readonly string[],
-): Pick<ModelDraft, "model" | "haikuModel" | "sonnetModel" | "opusModel"> {
+): Pick<
+  ModelDraft,
+  "model" | "haikuModel" | "sonnetModel" | "opusModel" | "fableModel"
+> {
   const haiku = newestModel(candidates, "haiku") ?? "";
   const sonnet = newestModel(candidates, "sonnet") ?? "";
   const opus = newestModel(candidates, "opus") ?? "";
+  const fable = newestModel(candidates, "fable") ?? "";
   return {
-    model: sonnet || opus || haiku,
+    model: sonnet || opus || haiku || fable,
     haikuModel: haiku,
     sonnetModel: sonnet,
     opusModel: opus,
+    fableModel: fable,
   };
 }
 
@@ -374,11 +433,7 @@ export function defaultModel(
   const name = first.toLowerCase().split("/").pop() ?? "";
   const kind = services.find((service) => service.models.includes(first))?.kind;
   if (/^claude\b/.test(name) || kind === "anthropic") {
-    return (
-      autoFillClaude(candidates).model ||
-      newestModel(candidates, "fable") ||
-      first
-    );
+    return autoFillClaude(candidates).model || first;
   }
   if (name.startsWith("gemini-") || kind === "gemini") {
     return newestGemini(candidates) ?? first;
@@ -396,10 +451,12 @@ export interface ModelDraft {
   opusModel: string;
   fableModel: string;
   subagentModel: string;
+  claude1m: boolean;
   /** Blank leaves Codex's default. */
   reasoningEffort: string;
   /** Null follows the default list; see `listSelection`. */
   models: string[] | null;
+  /** Blank until Pi has a saved or explicitly chosen default. */
   defaultProtocol: string;
   modelProtocols: ReadonlyMap<string, string>;
   contextWindow: string;
@@ -414,13 +471,27 @@ export const claudeTiers = [
   "subagentModel",
 ] as const;
 
+/** Turning the switch off also removes legacy, manually typed suffixes. */
+export function claudeWindowEdit(
+  draft: ModelDraft,
+  checked: boolean,
+): Partial<ModelDraft> {
+  const patch: Partial<ModelDraft> = { claude1m: checked };
+  if (!checked) {
+    for (const key of ["model", ...claudeTiers] as const)
+      patch[key] = gatewayModelId("claude", draft[key].trim());
+  }
+  return patch;
+}
+
 /**
  * The form a place starts from: the models its config holds now; else
  * `defaultModel` of the candidates `services` offer, and for Claude Code
  * each family's newest model.
  */
 export function initialDraft(
-  status: Pick<ClientConfigStatus, "client" | "models">,
+  status: Pick<ClientConfigStatus, "client" | "models"> &
+    Partial<Pick<ClientConfigStatus, "token_id">>,
   candidates: readonly string[],
   services: readonly Pick<Service, "kind" | "models">[] = [],
 ): ModelDraft {
@@ -434,11 +505,10 @@ export function initialDraft(
     opusModel: current.opusModel ?? "",
     fableModel: current.fableModel ?? "",
     subagentModel: current.subagentModel ?? "",
+    claude1m: current.claude1m ?? false,
     reasoningEffort: current.reasoningEffort ?? "",
     models: null,
-    defaultProtocol:
-      current.defaultProtocol ??
-      (status.client === "pi" ? builtinClientProtocols.pi : ""),
+    defaultProtocol: current.defaultProtocol ?? "",
     modelProtocols: new Map(Object.entries(current.modelProtocols ?? {})),
     contextWindow: text(current.contextWindow),
     maxTokens: text(current.maxTokens),
@@ -449,14 +519,20 @@ export function initialDraft(
     );
     return holds ? draft : { ...draft, ...autoFillClaude(candidates) };
   }
+  if (status.client === "claude_desktop" && !draft.model) {
+    // An existing profile with no pinned models uses /v1/models discovery.
+    if (status.token_id && !current.models?.length)
+      return { ...draft, models: [] };
+    draft.model = autoFillClaude(candidates).model;
+  }
   if (!draft.model) draft.model = defaultModel(candidates, services);
   return draft;
 }
 
 /**
  * The models a list client switches between: what the user picked, else
- * the list the config holds now, else every candidate. Models the catalog no
- * longer offers drop out once it is known.
+ * the list the config holds now, else as many candidates as fit. Once the
+ * catalog is known, drop models it no longer offers.
  */
 export function listSelection(
   draft: ModelDraft,
@@ -466,7 +542,7 @@ export function listSelection(
 ): string[] {
   if (draft.models) return draft.models;
   const current = status.models.models;
-  if (!current && (status.client === "codex" || status.client === "pi")) {
+  if (!current) {
     // Reserve places for explicit Pi overrides even when their models cannot
     // use the new default entry. The remaining places follow its candidates.
     const selected = new Set(
@@ -478,7 +554,6 @@ export function listSelection(
     }
     return [...selected];
   }
-  if (!current) return [...candidates];
   return catalogKnown
     ? current.filter((model) => candidates.includes(model))
     : current;
@@ -523,11 +598,12 @@ export function draftProblem(
   list: readonly string[] = draft.models ?? [],
 ): "model" | "limits" | "list" | null {
   if (
-    (client === "codex" || client === "pi") &&
+    list.length >= maxListModels &&
     new Set([draft.model.trim(), ...list].filter(Boolean)).size > maxListModels
   )
     return "list";
-  if (client !== "claude" && !draft.model.trim()) return "model";
+  if (client !== "claude" && client !== "claude_desktop" && !draft.model.trim())
+    return "model";
   if (
     client === "pi" &&
     (piLimit(draft.contextWindow) === null || piLimit(draft.maxTokens) === null)
@@ -547,21 +623,20 @@ export function draftModels(
   const client = entry.id;
   const model = draft.model.trim();
   if (client === "claude") {
-    return Object.fromEntries(
+    const models: ClientConfigModels = Object.fromEntries(
       (["model", ...claudeTiers] as const)
         .map((key) => [key, draft[key].trim()])
         .filter(([, value]) => value),
     );
+    if (draft.claude1m) models.claude1m = true;
+    return models;
   }
   const models: ClientConfigModels = { model };
   if (client === "codex" && draft.reasoningEffort) {
     models.reasoningEffort = draft.reasoningEffort;
   }
   if (entry.list)
-    models.models =
-      client === "codex" || client === "pi"
-        ? [...new Set([model, ...list].filter(Boolean))]
-        : [...list];
+    models.models = [...new Set([model, ...list].filter(Boolean))];
   if (client === "pi") {
     for (const key of ["contextWindow", "maxTokens"] as const) {
       const tokens = piLimit(draft[key]);

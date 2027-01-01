@@ -13,6 +13,7 @@ import {
   cheerPose,
   climbPose,
   coffeePose,
+  crewTypePose,
   hammerPose,
   lyingPose,
   penmarkPose,
@@ -22,18 +23,16 @@ import {
   seedOf,
   standPose,
   thinkPose,
-  typePose,
   walkPose,
   wrenchPose,
 } from "./live-crew-poses";
 import {
   drawGirl,
   hardHat,
-  isGirl,
   unitPx,
   type Pose as GirlPose,
 } from "./live-crew-rig";
-import { crownOf, spriteOf } from "./live-crew-sprites";
+import { crownOf, smallU, spriteClient, spriteOf } from "./live-crew-sprites";
 import type { ClientType } from "./request-record-model";
 import { clientSeriesSlot } from "./series-colors";
 
@@ -238,6 +237,28 @@ export const clamp = (value: number, low = 0, high = 1) =>
 /** Logical bounds of a stamp around its origin: left, top, right, bottom. */
 export type Box = readonly [number, number, number, number];
 
+/** Crop a stamp at its top or sides, or mask it with a path in art coordinates. */
+export type TraceClip = { top: number } | { halfWidth: number } | string;
+
+/** Artwork in its own coordinates. A width denotes an open brush stroke. */
+export interface TracePath {
+  ink: string;
+  d: string;
+  width?: number;
+}
+export type TracePalette = Readonly<
+  Record<
+    string,
+    | string
+    | {
+        top: number;
+        bottom: number;
+        colors: readonly string[];
+      }
+  >
+>;
+const paths = new WeakMap<TracePath, Path2D>();
+
 interface Stamp {
   canvas: HTMLCanvasElement | null;
   /** Device px from the bitmap's corner to the drawing origin. */
@@ -248,6 +269,15 @@ interface Stamp {
 /** Bitmaps a pen has drawn once and blits since, least recently used first. */
 class Stamps {
   private readonly map = new Map<string, Stamp>();
+  private bytes = 0;
+
+  constructor(readonly byteLimit = Infinity) {}
+
+  private cost({ canvas }: Stamp) {
+    return canvas && this.byteLimit < Infinity
+      ? canvas.width * canvas.height * 4
+      : 0;
+  }
 
   get(key: string): Stamp | undefined {
     const stamp = this.map.get(key);
@@ -258,23 +288,47 @@ class Stamps {
     return stamp;
   }
 
+  take(key: string) {
+    const stamp = this.map.get(key);
+    if (stamp) {
+      this.map.delete(key);
+      this.bytes -= this.cost(stamp);
+    }
+    return stamp;
+  }
+
   set(key: string, stamp: Stamp) {
+    const bytes = this.cost(stamp);
+    // An oversized bitmap can still be drawn once without evicting the cache.
+    if (bytes > this.byteLimit) return;
+    this.take(key);
     this.map.set(key, stamp);
-    if (this.map.size <= STAMP_LIMIT) return;
-    for (const old of this.map.keys()) {
+    this.bytes += bytes;
+    if (this.map.size <= STAMP_LIMIT && this.bytes <= this.byteLimit) return;
+    const count =
+      this.map.size > STAMP_LIMIT ? STAMP_LIMIT * 0.75 : STAMP_LIMIT;
+    for (const [old, entry] of this.map) {
+      this.bytes -= this.cost(entry);
       this.map.delete(old);
-      if (this.map.size <= STAMP_LIMIT * 0.75) break;
+      if (this.map.size <= count && this.bytes <= this.byteLimit) break;
     }
   }
 }
 
 const STAMP_LIMIT = 480;
 
-function bitmap(width: number, height: number) {
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, width);
-  canvas.height = Math.max(1, height);
+function bitmap(
+  width: number,
+  height: number,
+  reuse?: HTMLCanvasElement | null,
+) {
+  const canvas = reuse ?? document.createElement("canvas");
+  if (!reuse) {
+    canvas.width = Math.max(1, width);
+    canvas.height = Math.max(1, height);
+  }
   const g = canvas.getContext("2d");
+  if (reuse) g?.clearRect(0, 0, width, height);
   return g ? { canvas, g } : null;
 }
 
@@ -320,6 +374,8 @@ export class Pen {
       ox?: number;
       oy?: number;
       host?: Element | null;
+      /** Opt in to trimming and budgeting cached bitmaps in the live crew. */
+      stampBytes?: number;
     },
   ) {
     this.g = g;
@@ -332,7 +388,7 @@ export class Pen {
     this.ox = options.ox ?? 0;
     this.oy = options.oy ?? 0;
     this.host = options.host ?? null;
-    this.stamps = new Stamps();
+    this.stamps = new Stamps(options.stampBytes);
     this.widths = new Map();
   }
 
@@ -363,6 +419,59 @@ export class Pen {
       Math.max(1, this.dx(x + w) - x0),
       Math.max(1, this.dy(y + h) - y0),
     );
+  }
+
+  /** Keep the contours of a small drawing intact down to the final device pixel. */
+  trace(
+    part: readonly TracePath[],
+    palette: TracePalette,
+    transform: readonly [number, number, number, number, number, number],
+    clip?: TraceClip,
+  ) {
+    const g = this.g;
+    g.save();
+    if (clip && typeof clip !== "string") {
+      g.beginPath();
+      if ("top" in clip) {
+        g.rect(0, this.oy + clip.top * this.m, g.canvas.width, g.canvas.height);
+      } else {
+        const half = clip.halfWidth * this.m;
+        g.rect(this.ox - half, 0, 2 * half, g.canvas.height);
+      }
+      g.clip();
+    }
+    g.translate(this.ox, this.oy);
+    g.scale(this.m, this.m);
+    g.transform(...transform);
+    if (typeof clip === "string") g.clip(new Path2D(clip));
+    g.lineCap = "round";
+    g.lineJoin = "round";
+    for (const item of part) {
+      let path = paths.get(item);
+      if (!path) {
+        path = new Path2D(item.d);
+        paths.set(item, path);
+      }
+      const ink = palette[item.ink] ?? item.ink;
+      if (typeof ink === "string") {
+        g.fillStyle = ink;
+      } else {
+        const gradient = g.createLinearGradient(0, ink.top, 0, ink.bottom);
+        ink.colors.forEach((color, i) =>
+          gradient.addColorStop(i / (ink.colors.length - 1), color),
+        );
+        g.fillStyle = gradient;
+      }
+      if (!item.width) g.fill(path, "evenodd");
+      // Adjacent traced fills overlap by a fraction of a screen pixel to
+      // keep the underlying outline from showing through their shared edge.
+      if (item.width || item.ink !== "ink") {
+        g.strokeStyle = g.fillStyle;
+        g.lineWidth = item.width ?? 1.36;
+        g.stroke(path);
+      }
+    }
+    g.restore();
   }
 
   /** Many rects of one color as a single fill: `[x, y, w, h]` in logical px. */
@@ -416,14 +525,15 @@ export class Pen {
   /**
    * Draws what `paint` draws around the origin, within `box`, with the
    * origin at logical (x, y) rounded. `key` names the drawing; the first
-   * call draws it into a bitmap that later calls blit.
+   * call draws it into a bitmap that later calls blit. A painter can
+   * return the occupied bounds to trim its cached bitmap after painting.
    */
   stamp(
     key: string,
     x: number,
     y: number,
     box: Box,
-    paint: (pen: Pen) => void,
+    paint: (pen: Pen) => Box | void,
   ) {
     const dx = Math.round(x) * this.m + this.ox;
     const dy = Math.round(y) * this.m + this.oy;
@@ -443,30 +553,53 @@ export class Pen {
     }
   }
 
-  private draw(box: Box, fx: number, fy: number, paint: (pen: Pen) => void) {
+  private draw(
+    box: Box,
+    fx: number,
+    fy: number,
+    paint: (pen: Pen) => Box | void,
+  ) {
     const m = this.m;
     const x = Math.ceil(-box[0] * m) + 1;
     const y = Math.ceil(-box[1] * m) + 1;
-    const made = bitmap(
-      x + Math.ceil(box[2] * m) + 2,
-      y + Math.ceil(box[3] * m) + 2,
+    const width = x + Math.ceil(box[2] * m) + 2;
+    const height = y + Math.ceil(box[3] * m) + 2;
+    // WebKit antialiasing depends on both the origin and the size of the
+    // surface. Paint at the original size and trim only whole device pixels.
+    const workKey =
+      this.stamps.byteLimit < Infinity ? `work|${width}|${height}` : null;
+    const reused = workKey ? this.stamps.take(workKey)?.canvas : null;
+    const made = bitmap(width, height, reused);
+    if (!made) return { canvas: null, x, y };
+    const { canvas, g } = made;
+    const bounds = paint(
+      new Pen(g, {
+        m,
+        dpr: this.dpr,
+        W: this.W,
+        H: this.H,
+        font: this.font,
+        palette: this.palette,
+        ox: x + fx,
+        oy: y + fy,
+        host: this.host,
+      }),
     );
-    if (made) {
-      paint(
-        new Pen(made.g, {
-          m,
-          dpr: this.dpr,
-          W: this.W,
-          H: this.H,
-          font: this.font,
-          palette: this.palette,
-          ox: x + fx,
-          oy: y + fy,
-          host: this.host,
-        }),
-      );
-    }
-    return { canvas: made?.canvas ?? null, x, y };
+    const full = { canvas, x, y };
+    if (!bounds || !workKey) return full;
+    // Keep the stamp's original one-pixel bleed and fractional placement.
+    const [l, t, r, b] = bounds;
+    const left = Math.max(0, x + Math.floor(l * m) - 1);
+    const top = Math.max(0, y + Math.floor(t * m) - 1);
+    const w = Math.min(width, x + Math.ceil(r * m) + 2) - left;
+    const h = Math.min(height, y + Math.ceil(b * m) + 2) - top;
+    if (w <= 0 || h <= 0 || (w === width && h === height)) return full;
+    const trimmed = bitmap(w, h);
+    if (!trimmed) return full;
+    trimmed.g.drawImage(canvas, left, top, w, h, 0, 0, w, h);
+    // Temporary surfaces share the same LRU and memory budget as the results.
+    this.stamps.set(workKey, full);
+    return { canvas: trimmed.canvas, x: x - left, y: y - top };
   }
 
   /** A vertical fade of `color` from alpha `top` down to `bottom`. */
@@ -854,6 +987,7 @@ export function tintOf(palette: CrewPalette, client: ClientType): Tint {
 /** What drawing needs of a character or a clone. */
 export type Figure = CrewWalker & {
   client: ClientType;
+  act?: CrewMember["act"];
   hat?: boolean;
   dx?: number;
   jump?: number;
@@ -873,10 +1007,11 @@ export function figureOf(
 }
 
 const widthOf = (figure: Figure) => spriteOf(figure.client).w;
+const isGirl = (client: ClientType) => spriteOf(client).girl;
 
 /** Where an act's seed comes from: each clone on its own beat. */
 const seedFor = (ch: Figure) =>
-  seedOf(`${ch.client}${(ch as { id?: string }).id ?? ""}`);
+  seedOf(`${spriteClient(ch.client)}${(ch as { id?: string }).id ?? ""}`);
 
 /** Logical px of a girl's pose lift, given in fine cells. */
 const lifted = (ch: Figure, cells: number) => (cells * ch.u) / 1.5;
@@ -900,7 +1035,7 @@ function girl(pen: Pen, ch: Figure, pose: GirlPose, lift = 0, lie = false) {
       : pose;
   return drawGirl(
     pen,
-    ch.client,
+    spriteClient(ch.client),
     ch.dx ?? ch.x,
     ch.fy - lift,
     ch.u,
@@ -1061,13 +1196,13 @@ export function arm(
  * `live-crew-poses`; a critter waves a stub arm.
  */
 export const Act = {
-  /** At a keyboard at her side. */
+  /** A laptop for writing, a keyboard for the station's monitor. */
   type(pen: Pen, ch: Figure) {
     if (isGirl(ch.client))
       return void girl(
         pen,
         ch,
-        typePose(ch.t, seedFor(ch), pen.palette, false),
+        crewTypePose(ch.t, seedFor(ch), ch.act === "write"),
       );
     body(pen, ch, { sit: true });
     const k = Math.floor(ch.t * 5) % 2;
@@ -1090,7 +1225,7 @@ export const Act = {
       onHit?.();
     };
     if (isGirl(ch.client)) {
-      const h = hammerPose(ch.t, seedFor(ch), pen.palette, low);
+      const h = hammerPose(ch.t, seedFor(ch), pen.palette, low, ch.hat);
       girl(pen, ch, h.pose);
       if (h.strike) strike(...girlAt(ch, h.head.x, h.head.y));
       return;
@@ -1559,15 +1694,32 @@ export function stepOrb(
 /** Vendor marks rasterised once, by mark; a missing one draws no orb yet. */
 export type CrewMarks = ReadonlyMap<string, CanvasImageSource>;
 
-function drawOrb(pen: Pen, member: CrewMember, marks: CrewMarks) {
+/** A station can draw someone away from their usual spot, e.g. in the cab. */
+interface StagePosition {
+  x: number;
+  nameX: number;
+  seatY?: number;
+}
+
+function drawOrb(
+  pen: Pen,
+  member: CrewMember,
+  marks: CrewMarks,
+  hat?: { x: number; seatY?: number },
+) {
   const o = member.orb;
   if (!o || member.alpha < 0.05) return;
   const markName = markOf(o.model);
   const mark = marks.get(markName);
   if (!mark) return;
   const p = pen.palette;
-  const x = Math.round(o.x);
-  const y = Math.round(o.y);
+  // Keep the mark outside the brim even as the carrier turns or the driver sits.
+  const seated = hat?.seatY !== undefined;
+  const u = seated ? smallU(member.u) : member.u;
+  const x = Math.round(hat ? hat.x - member.face * (9.6 * u + 16) : o.x);
+  const y = Math.round(
+    hat ? (hat.seatY ?? member.fy) - (seated ? 24 : 28) * u : o.y,
+  );
   pen.alpha(member.alpha * o.in * (o.dim ? 0.55 : 1));
   // Writing, a steady ring of its vendor's color shows round it.
   if (o.glow)
@@ -1593,7 +1745,7 @@ export interface CrewWords {
 /** How a scene draws a character at its station, and its hats. */
 export interface Stage {
   hat: boolean;
-  perform(pen: Pen, member: CrewMember): void;
+  perform(pen: Pen, member: CrewMember): StagePosition | void;
   fx: Pixel[];
 }
 
@@ -1616,6 +1768,7 @@ export function drawCrew(
 ) {
   const p = pen.palette;
   const sorted = [...crew.members].sort((a, b) => a.fy - b.fy || a.x - b.x);
+  const k = pen.m / pen.dpr;
   const tags: Array<{
     s: string;
     x: number;
@@ -1630,7 +1783,9 @@ export function drawCrew(
     if (member.x < -60 || member.x > pen.W + 60 || member.waiting) continue;
     const ch = figureOf(member, undefined, stage.hat);
     const tint = tintOf(p, member.client);
-    const above = crownOf(member, member.client) - 16;
+    const hat = stage.hat && isGirl(member.client);
+    // A chip extends 11 CSS pixels either side of its center.
+    const above = crownOf(member, member.client) - (hat ? 11 / k + 7 : 16);
     for (const clone of member.clones) {
       const small = figureOf(member, clone, stage.hat);
       if (clone.phase === "work" && clone.act === "bash") Act.type(pen, small);
@@ -1650,12 +1805,17 @@ export function drawCrew(
               : clone.walk,
         });
     }
+    let position: StagePosition | undefined;
     if (member.slip > 0) Act.slip(pen, ch);
     else if (member.jump > 0) Act.celebrate(pen, ch);
     else if (member.climb) Act.climb(pen, ch);
     else if (!member.arrived) body(pen, ch, { walk: member.walk });
-    else stage.perform(pen, member);
-    drawOrb(pen, member, marks);
+    else {
+      const at = stage.perform(pen, member);
+      if (hat && at) position = at;
+    }
+    const x = position?.x ?? member.x;
+    drawOrb(pen, member, marks, hat ? (position ?? member) : undefined);
     const working =
       !member.leaving && member.arrived && member.slip <= 0 && member.jump <= 0;
     if (working && member.act === "think") thought(pen, member);
@@ -1663,14 +1823,14 @@ export function drawCrew(
     if (working && member.act === "write" && Math.round(member.rate) > 0) {
       bubbles.push({
         s: `${Math.round(member.rate)} tok/s`,
-        x: member.x,
+        x,
         y: above,
         color: tint.o,
       });
     } else if (working && member.tool) {
       bubbles.push({
         s: member.count > 1 ? `${member.tool} ×${member.count}` : member.tool,
-        x: member.x,
+        x,
         y: above,
         color: tint.o,
       });
@@ -1685,9 +1845,16 @@ export function drawCrew(
     }
     // A name shows once its owner is in the scene.
     if (!member.climb && member.x >= 0 && member.x <= pen.W) {
+      const name = words.name(member.client);
+      // The cab is left of the station. Keep even a long driver name in view.
+      const inset = position ? (pen.measure(name, 11) / 2 + 2) / k : 0;
       tags.push({
-        s: words.name(member.client),
-        x: clamp(member.x, 44, pen.W - 54),
+        s: name,
+        x: clamp(
+          position?.nameX ?? member.x,
+          Math.max(44, inset),
+          pen.W - Math.max(54, inset),
+        ),
         y: member.fy + 15,
         a: member.alpha,
         first: member.arrived && !member.leaving,
@@ -1704,7 +1871,7 @@ export function drawCrew(
     list
       .sort((a, b) => Number(!a.first) - Number(!b.first) || a.x - b.x)
       .forEach((item) => {
-        const w = (pen.measure(item.s, size) + 16) / (pen.m / pen.dpr);
+        const w = (pen.measure(item.s, size) + 16) / k;
         let y = item.y;
         while (
           placed.some(
@@ -1718,7 +1885,6 @@ export function drawCrew(
         item.y = y;
       });
   };
-  const k = pen.m / pen.dpr;
   stack(bubbles, 11, -24 / k);
   stack(tags, 11, 14 / k);
   for (const bubble of bubbles)

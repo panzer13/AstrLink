@@ -1,9 +1,11 @@
 import type { StatusTone } from "@/components/StatusDot";
 import {
   AmpColor,
+  AstrLinkColor,
   BaiduColor,
   CherryStudioColor,
   ClaudeCodeColor,
+  ClaudeColor,
   ClineMono,
   CodeBuddyColor,
   CodexColor,
@@ -51,7 +53,9 @@ export type ClientBrandMark = typeof CursorMono;
  * `ClientMark`.
  */
 const brandMarks: Record<string, ClientBrandMark> = {
+  astrlink: AstrLinkColor,
   claude: ClaudeCodeColor,
+  claude_desktop: ClaudeColor,
   codex: CodexColor,
   gemini: GeminiColor,
   opencode: OpenCodeMono,
@@ -199,6 +203,9 @@ export function configBadge(
     ["configured", "outdated", "modified", "manual"].includes(status.state);
   if (otherToken) {
     return { tone: "neutral", label: t("clientSetup.state.other_token") };
+  }
+  if (status.notes.includes("network_unavailable")) {
+    return { tone: "pending", label: t("clientSetup.addressUnavailable") };
   }
   if (
     missing.length > 0 &&

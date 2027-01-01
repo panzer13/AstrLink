@@ -357,6 +357,9 @@ func (b *bridge) cases() []bridgeCase {
 		{name: "pricing model", call: func(ctx context.Context) (any, error) {
 			return p.Pricing(ctx, "model", nil, raw(`{"model":"gpt/5 mini"}`))
 		}, method: get, path: "/control/v1/model-metadata?model=gpt%2F5%20mini", timeout: short, limit: normal, reply: `{"model":"gpt-5-mini"}`},
+		{name: "routed model", call: func(ctx context.Context) (any, error) {
+			return p.Pricing(ctx, "model", nil, raw(`{"model":"alias","tokenId":"token_01","protocol":"anthropic.messages","streaming":true}`))
+		}, method: post, path: "/control/v1/model-metadata/resolve", body: `{"models":["alias"],"token_id":"token_01","protocol":"anthropic.messages","streaming":true}`, timeout: short, limit: normal, reply: `{"alias":{"model":"claude","context_tokens":100000}}`},
 		{name: "pricing sync", call: func(ctx context.Context) (any, error) { return p.Pricing(ctx, "sync", nil, raw("null")) },
 			method: post, path: "/control/v1/pricing/sync", timeout: 150 * time.Second, limit: normal, reply: `{"ok":true}`},
 		{name: "pricing configure", call: func(ctx context.Context) (any, error) {
@@ -420,6 +423,12 @@ func (b *bridge) cases() []bridgeCase {
 			return ro.BuiltinToolAction(ctx, "web_search", "test", raw(webSearchTool))
 		}, method: post, path: "/control/v1/builtin-tools/web_search/test", body: webSearchTool,
 			timeout: 45 * time.Second, limit: normal, reply: `{"ok":true}`},
+		{name: "builtin_tool_action scoped key", call: func(ctx context.Context) (any, error) {
+			return ro.BuiltinToolAction(ctx, "web_search", "save_key", raw(`{"profile_id":"tool_one","secret":"test-key","tool":{"profile_id":"tool_one","profiles":[{"id":"tool_one","name":"Exa","backend":"external","base_url":"https://api.exa.ai"}],"enabled":true,"backend":""}}`))
+		}, method: put, path: "/control/v1/builtin-tools/web_search/credential?profile_id=tool_one", body: `{"secret":"test-key","tool":{"profile_id":"tool_one","profiles":[{"id":"tool_one","name":"Exa","backend":"external","base_url":"https://api.exa.ai"}],"enabled":true,"backend":""}}`, timeout: short, limit: normal, reply: `{"configured":true}`},
+		{name: "builtin_tool_action scoped status", call: func(ctx context.Context) (any, error) {
+			return ro.BuiltinToolAction(ctx, "image_generation", "status", raw(`{"profile_id":"tool_one"}`))
+		}, method: get, path: "/control/v1/builtin-tools/image_generation/credential?profile_id=tool_one", timeout: short, limit: normal, reply: `{"configured":false}`},
 		{name: "builtin_tool_action status", call: func(ctx context.Context) (any, error) {
 			return ro.BuiltinToolAction(ctx, "image_generation", "status", nil)
 		}, method: get, path: "/control/v1/builtin-tools/image_generation/credential", timeout: short, limit: normal, reply: `{"configured":false}`},
@@ -869,6 +878,21 @@ func TestPricingModelIsNullWhenCoreDoesNotKnowIt(t *testing.T) {
 	value, err := b.pricing.Pricing(t.Context(), "model", nil, raw(`{"model":"unknown"}`))
 	if err != nil || string(value) != "null" {
 		t.Errorf("unknown model = %s, %v", value, err)
+	}
+	b.core.answer(http.StatusOK, "", `{"other":{"context_tokens":42}}`)
+	value, err = b.pricing.Pricing(t.Context(), "model", nil, raw(`{"model":"unknown","tokenId":"token_01","protocol":"openai.chat","streaming":false}`))
+	if err != nil || string(value) != "null" {
+		t.Errorf("unknown routed model = %s, %v", value, err)
+	}
+	b.core.answer(http.StatusOK, "", `{}`)
+	for _, invalid := range []string{
+		`{"model":"m","tokenId":"","protocol":"openai.chat","streaming":true}`,
+		`{"model":"m","tokenId":"token_01","streaming":true}`,
+		`{"model":"m","protocol":"openai.chat"}`,
+	} {
+		if _, err := b.pricing.Pricing(t.Context(), "model", nil, raw(invalid)); err == nil || len(b.core.seen()) != 0 {
+			t.Fatalf("partial route used a global lookup: %s", invalid)
+		}
 	}
 }
 

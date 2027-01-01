@@ -37,19 +37,36 @@ func hasEffect(f Frame, kind EffectKind) bool {
 	return slices.ContainsFunc(f.Effects, func(x Effect) bool { return x.Kind == kind })
 }
 
+func TestPetSizesAtDisplayScales(t *testing.T) {
+	e := setup()
+	for _, dpr := range []float64{1, 1.25, 1.5, 1.75, 2, 3} {
+		g := e.geometry
+		g.DPR = dpr
+		e.Apply(Input{Geometry: &g})
+		var previous Frame
+		for _, tc := range []struct {
+			size prefs.ToySize
+			cell float64
+		}{{prefs.ToySmall, 1}, {prefs.ToySizeNormal, 1.5}, {prefs.ToyLarge, 2}} {
+			cfg := e.cfg
+			cfg.Pet.Size = tc.size
+			e.Apply(Input{Prefs: &cfg})
+			f := advance(e, 0)
+			if f.Pose.CellSize != tc.cell || f.Pose.SpriteBounds().H <= previous.Pose.SpriteBounds().H ||
+				f.HitRects.Body.H <= previous.HitRects.Body.H || f.RenderKey == previous.RenderKey {
+				t.Errorf("%gx %s: cell %g, sprite height %g, hit height %g", dpr, tc.size, f.Pose.CellSize, f.Pose.SpriteBounds().H, f.HitRects.Body.H)
+			}
+			previous = f
+		}
+	}
+}
+
 func TestPose(t *testing.T) {
 	e := setup()
 	f := advance(e, 0)
 	if f.Pose.KitID != prefs.PetDeepseekHarness || f.Pose.Anchor != (Point{1080, 610}) || f.Pose.Hand != (Point{1057.5, 532}) || f.Pose.Body.H != 141 || f.HitRects.Body.Y != 463 || f.HitRects.Body.H != 151 {
 		t.Fatal(f)
 	}
-	for _, tc := range []struct{ dpr, cell float64 }{{1, 1}, {1.5, 2 / 1.5}, {2, 1.5}, {3, 4.0 / 3}} {
-		e.geometry.DPR = tc.dpr
-		if e.cell() != tc.cell {
-			t.Fatal(tc)
-		}
-	}
-	e.geometry.DPR = 2
 	for id, k := range kits {
 		e.client = id
 		for act, clip := range map[string]string{"": "idle", "bash": "type", "write": "type", "edit": "sketch", "read": "read", "search": "lens", "think": "think", "wait": "idle"} {
@@ -515,9 +532,9 @@ func TestRepeatedContextMenuMeasurement(t *testing.T) {
 	}
 	open(20)
 	f := advance(e, 0)
-	e.Apply(Input{Layout: &Layout{RenderKey: f.RenderKey, Menu: Rect{W: 208, H: 160}}})
+	e.Apply(Input{Layout: &Layout{RenderKey: f.RenderKey, Menu: Rect{W: 382, H: 332}}})
 	f = advance(e, 0)
-	if f.HitRects.Menu.W != 208 {
+	if f.HitRects.Menu.W != 382 {
 		t.Fatal(f.HitRects)
 	}
 	for _, dy := range []float64{25, 30, 35} {
@@ -530,7 +547,7 @@ func TestRepeatedContextMenuMeasurement(t *testing.T) {
 			}
 		}
 		p := open(dy)
-		want := Rect{X: e.geometry.W - 308 - 208, Y: round(e.pos.Y - (f.Pose.Body.H+160)/2), W: 208, H: 160}
+		want := Rect{X: e.geometry.W - 308 - 382, Y: e.geometry.H - CompanionHeight - 4, W: 382, H: 332}
 		if e.menuBounds != want {
 			t.Fatalf("before frame: %v want %v", e.menuBounds, want)
 		}
@@ -538,6 +555,12 @@ func TestRepeatedContextMenuMeasurement(t *testing.T) {
 		if !f.Menu.Open || f.Menu.Anchor != p || f.HitRects.Menu != want {
 			t.Fatal(f.Menu, f.HitRects)
 		}
+	}
+	play := f.HitRects.Menu
+	e.chooseCompanion(MenuTea)
+	e.layout.Menu.H = CompanionHeight
+	if tea := e.menuRect(); tea.X != play.X || tea.Y != play.Y {
+		t.Fatalf("tabs jumped %v to %v", play, tea)
 	}
 }
 
@@ -746,5 +769,71 @@ func TestSyntheticParentWithFailedChildDoesNotFabricateReply(t *testing.T) {
 		if e.memo.Replies != 0 || f.Speech.Kind == SpeechReply {
 			t.Fatalf("synthetic parent with failed child fabricated reply: replies=%d speech=%+v", e.memo.Replies, f.Speech)
 		}
+	}
+}
+
+func TestMemoSnapshotsFollowChangesNotFrames(t *testing.T) {
+	e := setup()
+	initial := e.TakeMemoSnapshot()
+	if initial == nil || initial.Date != e.memo.Date {
+		t.Fatal("missing initial snapshot")
+	}
+	e.menu = &e.pos
+	e.chooseCompanion(MenuTea)
+	advance(e, 1)
+	if e.TakeMemoSnapshot() != nil {
+		t.Fatal("animation republished unchanged progress")
+	}
+	e.serve(Peach)
+	fed := e.TakeMemoSnapshot()
+	if fed == nil || fed.Companionship.Shelf.FedToday != 1 || initial.Companionship.Shelf.FedToday != 0 {
+		t.Fatal("first cup was not published immediately and independently")
+	}
+	advance(e, 4.2)
+	if e.TakeMemoSnapshot() != nil {
+		t.Fatal("disk debounce republished the last snapshot")
+	}
+	e.chooseCompanion(MenuWardrobe)
+	e.chooseCompanion("night")
+	if e.TakeMemoSnapshot() != nil {
+		t.Fatal("trial was persisted")
+	}
+	e.chooseCompanion(MenuPlain)
+	if current := e.TakeMemoSnapshot(); current == nil || current.Companionship.DeepSeek.Outfit != MenuPlain || fed.Companionship.DeepSeek.Outfit != "" {
+		t.Fatal("headwear choice did not produce an independent snapshot")
+	}
+	e.Apply(Input{Memo: fed})
+	if restored := e.TakeMemoSnapshot(); restored == nil || restored.Companionship != fed.Companionship {
+		t.Fatal("restored progress did not reach the panel")
+	}
+	e.Step(0, start.AddDate(0, 0, 1))
+	if tomorrow := e.TakeMemoSnapshot(); tomorrow == nil || tomorrow.Companionship.Shelf.FedToday != 0 || fed.Companionship.Shelf.FedToday != 1 {
+		t.Fatal("new day did not publish a fresh snapshot")
+	}
+}
+
+// Include render-key generation, which runs on every overlay tick even
+// when the menu is closed. Warm the sprite cache before timing.
+func BenchmarkCompanionFrame(b *testing.B) {
+	for _, page := range []MenuID{"", MenuTea, MenuWardrobe} {
+		name := string(page)
+		if name == "" {
+			name = "idle"
+		}
+		b.Run(name, func(b *testing.B) {
+			e := setup()
+			e.memo.Companionship.Days = 1
+			e.memo.Companionship.DeepSeek.Outfit = "star"
+			if page != "" {
+				e.menu = &e.pos
+				e.menuPage = page
+				e.layout.Menu = Rect{W: 382, H: 502}
+			}
+			e.frame()
+			b.ReportAllocs()
+			for b.Loop() {
+				e.Step(time.Second/15, start)
+			}
+		})
 	}
 }

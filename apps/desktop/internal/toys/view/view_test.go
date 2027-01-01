@@ -254,6 +254,27 @@ func TestSpeechAndMenu(t *testing.T) {
 	}
 }
 
+func TestTeaTokenBalanceNeverRoundsUpToPrice(t *testing.T) {
+	for _, tc := range []struct {
+		locale prefs.Locale
+		value  int64
+		want   string
+	}{
+		{prefs.LocaleZhCN, 1, "1 Token"},
+		{prefs.LocaleZhCN, 39_999_999, "3999.99 万 Token"},
+		{prefs.LocaleZhCN, 40_000_000, "4000 万 Token"},
+		{prefs.LocaleEn, 1, "1 token"},
+		{prefs.LocaleEn, 59_999_999, "59.999M tokens"},
+		{prefs.LocaleEn, 60_000_000, "60M tokens"},
+		{prefs.LocaleJa, 59_999_999, "5999.99 万トークン"},
+	} {
+		u := companionPanel{locale: tc.locale}
+		if got := u.teaTokens(tc.value); got != tc.want {
+			t.Errorf("%s %d: got %q want %q", tc.locale, tc.value, got, tc.want)
+		}
+	}
+}
+
 func TestCompanionMenuFits(t *testing.T) {
 	for _, size := range []scene.Geometry{{W: 1280, H: 720, DPR: 2}, {W: 1024, H: 600, DPR: 1}, {W: 320, H: 600, DPR: 2}} {
 		for _, locale := range []prefs.Locale{prefs.LocaleZhCN, prefs.LocaleEn, prefs.LocaleJa} {
@@ -262,10 +283,11 @@ func TestCompanionMenuFits(t *testing.T) {
 				f.Geometry, f.Locale = size, locale
 				f.Menu = scene.Menu{Open: true, Anchor: scene.Point{X: 6, Y: 36}, Companion: scene.CompanionMenu{
 					Page: scene.MenuTea, Character: prefs.PetGeminiCLI, Days: 7, Level: 4, Affinity: 19, Favorite: scene.Soda, LastDrink: scene.SeaSalt, Wearing: "bow",
-					Tea: scene.TeaMenu{Cups: [4]int{1, 12, 0, 2}, EarnedToday: 2, Progress: [4]int64{29, 14_999_999, 59, 29_999_999}, Stamps: 2},
+					Tea: scene.TeaMenu{TeaOffer: scene.TeaOffer{Character: prefs.PetGeminiCLI, Group: scene.MenuClassic, Cups: &scene.TeaStock{1, 12, 0, 2}, FedToday: 2}, Selected: scene.Nebula, Wish: scene.Strawberry, Balance: scene.TeaBalance{Turns: 234, Tokens: 124_999_999},
+						Stamps: 2, ServedToday: true, Gain: scene.TeaGain{Affinity: 1}},
 				}}
 				m := start(t, f)
-				for _, page := range []scene.MenuID{scene.MenuTea, scene.MenuWardrobe} {
+				for _, page := range []scene.MenuID{scene.MenuTea, scene.MenuBook, scene.MenuWardrobe} {
 					if f.Menu.Companion.Page != page {
 						f.Menu.Companion.Page = page
 						f.RenderKey++
@@ -279,14 +301,37 @@ func TestCompanionMenuFits(t *testing.T) {
 					f.RenderKey++
 					m.publish(f)
 					m.checkHit(t, "menu", r)
-					ids := []string{"play", "tea", "wardrobe", "close"}
+					ids := []string{"play", "tea", "book", "wardrobe", "close"}
 					if page == scene.MenuTea {
-						ids = append(ids, "peach", "cocoa", "seaSalt", "soda")
-						if !m.Find("id:toy-menu-seaSalt").Props.Disabled || m.Find("id:toy-menu-soda").Props.Disabled {
-							t.Fatal("empty and available servings have the wrong states")
+						feedback := m.Find("id:toy-tea-feedback").Bounds()
+						if float64(feedback.Origin.Y+feedback.Size.Height) > r.Y+r.H {
+							t.Fatal("last drink outside the panel", r, feedback)
 						}
+						for _, id := range scene.TeaChoices(scene.MenuClassic) {
+							ids = append(ids, string(id), "buy-"+string(id), "feed-"+string(id))
+						}
+						for _, group := range scene.TeaGroups() {
+							ids = append(ids, string(group))
+						}
+					} else if page == scene.MenuBook {
+						for _, recipe := range scene.TeaRecipes() {
+							ids = append(ids, string(recipe.Drink))
+						}
+						ids = append(ids, "locate")
 					} else {
-						ids = append(ids, "star", "flower", "bow", "crown", "plain", "auto")
+						for _, piece := range scene.Headpieces() {
+							ids = append(ids, string(piece.ID))
+						}
+						ids = append(ids, "plain", "auto")
+					}
+					body := map[scene.MenuID]string{scene.MenuTea: "toy-tea-body", scene.MenuBook: "toy-tea-book", scene.MenuWardrobe: "toy-tea-wardrobe"}[page]
+					region := m.Find("id:" + body).Bounds()
+					t.Logf("%s area %.0f of %.0f pt", page, region.Size.Height, r.H)
+					if float64(region.Size.Height) < 0.60*r.H || float64(region.Origin.Y+region.Size.Height) > r.Y+r.H {
+						t.Fatal("unusable panel height", region, r)
+					}
+					if strings.Contains(strings.Join(m.Texts(), " "), "desktopToys.") {
+						t.Fatal("missing locale", m.Texts())
 					}
 					for _, id := range ids {
 						btn := m.Find("id:toy-menu-" + id).Bounds()
@@ -298,6 +343,58 @@ func TestCompanionMenuFits(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestTeaBalanceUpdatesWithoutRemountingUnchangedButtons(t *testing.T) {
+	f := example()
+	f.Locale = prefs.LocaleZhCN
+	f.Menu = scene.Menu{Open: true, Companion: scene.CompanionMenu{
+		Page: scene.MenuTea, Character: prefs.PetGeminiCLI, Level: 2,
+		Tea: scene.TeaMenu{TeaOffer: scene.TeaOffer{Group: scene.MenuFruit}, Wish: scene.Blueberry, Balance: scene.TeaBalance{Turns: 58}},
+	}}
+	m := start(t, f)
+	f.HitRects.Menu = m.layouts[len(m.layouts)-1].Menu
+	update := func(turns, tokens int64) {
+		f.Menu.Companion.Tea.Balance = scene.TeaBalance{Turns: turns, Tokens: tokens}
+		f.RenderKey++
+		m.publish(f)
+	}
+	const peach, berry = "id:toy-menu-buy-whitePeach", "id:toy-menu-buy-blueberry"
+	update(58, 0)
+	before := m.Find(peach).ID
+	update(59, 0)
+	if m.Find(peach).ID != before || !m.Find(peach).Props.Disabled || !slices.Contains(m.Texts(), "59 轮 · 0 Token") {
+		t.Fatal("balance should refresh without replacing the button", m.Texts())
+	}
+	update(60, 0)
+	if m.Find(peach).Props.Disabled || !m.Find(berry).Props.Disabled {
+		t.Fatal("turn threshold did not update the available drinks")
+	}
+	update(0, 30_000_000)
+	if !m.Find(peach).Props.Disabled || m.Find(berry).Props.Disabled {
+		t.Fatal("purchase buttons did not follow both balances")
+	}
+}
+
+func TestTeaFeedbackAtDailyLimit(t *testing.T) {
+	f := example()
+	f.Locale = prefs.LocaleZhCN
+	f.Menu = scene.Menu{Open: true, Companion: scene.CompanionMenu{
+		Page: scene.MenuTea, Character: prefs.PetGeminiCLI, Level: 2, LastDrink: scene.SeaSalt,
+		Tea: scene.TeaMenu{TeaOffer: scene.TeaOffer{FedToday: scene.DailyFeedingLimit, Group: scene.MenuClassic}, Wish: scene.Soda, Book: scene.TeaBook{Counts: [16]int{6: 1}}, ServedToday: true},
+	}}
+	m := start(t, f)
+	f.HitRects.Menu = m.layouts[len(m.layouts)-1].Menu
+	f.RenderKey++
+	m.publish(f)
+	for _, want := range []string{"已喂 2 / 2 杯", "可用", "投喂", "海盐奶盖 · 喜欢", "今日心愿", "柠檬苏打"} {
+		if !slices.Contains(m.Texts(), want) {
+			t.Fatalf("missing %q with no cups or hearts: %v", want, m.Texts())
+		}
+	}
+	if strings.Contains(strings.Join(m.Texts(), " "), "亲密度 +") {
+		t.Fatal("showed an unearned reward", m.Texts())
 	}
 }
 
@@ -387,8 +484,8 @@ func TestCanvas(t *testing.T) {
 			for i := range d.Ops {
 				op := &d.Ops[i]
 				if src := d.Image(op); src != nil {
-					if src.Pixels == nil || !src.Frozen || op.Sampling != core.ImageSamplingNearest {
-						t.Fatalf("sprite sampling %v frozen %v", op.Sampling, src.Frozen)
+					if src.Pixels == nil || !src.Frozen || op.Sampling() != core.ImageSamplingNearest {
+						t.Fatalf("sprite sampling %v frozen %v", op.Sampling(), src.Frozen)
 					}
 					images++
 				}
@@ -623,5 +720,76 @@ func TestLongToolChipStaysWithinScreen(t *testing.T) {
 		if lo < 6 || hi >= img.Rect.Dx()-6 || hi-lo < 100 {
 			t.Fatalf("chip at %g spans device pixels %d..%d", x, lo, hi)
 		}
+	}
+}
+
+func TestNarrowTeaRewardsAndRecipeDetails(t *testing.T) {
+	for _, locale := range []prefs.Locale{prefs.LocaleZhCN, prefs.LocaleEn, prefs.LocaleJa} {
+		t.Run(string(locale), func(t *testing.T) {
+			f := example()
+			f.Geometry = scene.Geometry{W: 320, H: 600, Top: 24, DPR: 2}
+			f.Locale = locale
+			f.Menu = scene.Menu{Open: true, Anchor: scene.Point{X: 6, Y: 32}}
+			panel := &f.Menu.Companion
+			panel.Character, panel.Page, panel.Level = prefs.PetGeminiCLI, scene.MenuTea, 3
+			panel.Favorite, panel.LastDrink = scene.Soda, scene.Soda
+			tea := &panel.Tea
+			tea.TeaOffer = scene.TeaOffer{FedToday: 1, Group: scene.MenuClassic, Character: panel.Character}
+			tea.ServedToday, tea.Wish, tea.Stamps = true, scene.Blueberry, 1
+			tea.Balance = scene.TeaBalance{Turns: math.MaxInt64, Tokens: math.MaxInt64}
+			tea.Gain = scene.TeaGain{Affinity: 2, Stamp: true, Fresh: true}
+			for i, piece := range scene.Headpieces() {
+				if piece.ID == "berrycap" || piece.ID == "crown" {
+					tea.Gain.NewGear |= 1 << i
+				}
+			}
+			for i, r := range scene.TeaRecipes() {
+				if r.Drink == scene.Soda || r.Drink == scene.WhitePeach || r.Drink == scene.Blueberry {
+					tea.Book.Counts[i] = 1
+				}
+				if r.Drink == scene.Nebula {
+					tea.Gain.NewMix |= 1 << i
+				}
+			}
+			m := start(t, f)
+			check := func(id string) {
+				t.Helper()
+				f.RenderKey++
+				m.publish(f)
+				r := m.layouts[len(m.layouts)-1].Menu
+				f.HitRects.Menu = r
+				f.RenderKey++
+				m.publish(f)
+				b := m.Find("id:" + id).Bounds()
+				if r.X < 0 || r.Y < 24 || r.W+r.X > 320 || r.H+r.Y > 600 || float64(b.Origin.X+b.Size.Width) > r.X+r.W || float64(b.Origin.Y+b.Size.Height) > r.Y+r.H {
+					t.Fatal("clipped content", r, b)
+				}
+				if texts := strings.Join(m.Texts(), " "); strings.Contains(texts, "desktopToys.") || strings.Contains(texts, "{{") {
+					t.Fatal("incomplete text", texts)
+				}
+			}
+			check("toy-menu-unlock-nebulaFizz")
+			check("toy-tea-feedback")
+			tea.FedToday, tea.Gain, tea.ServedToday = 0, scene.TeaGain{}, false
+			check("toy-menu-feed-soda")
+			buy, feed := m.Find("id:toy-menu-buy-soda").Bounds(), m.Find("id:toy-menu-feed-soda").Bounds()
+			if buy.Origin.Y != feed.Origin.Y || buy.Size.Height != feed.Size.Height || buy.Origin.X+buy.Size.Width >= feed.Origin.X {
+				t.Fatal("drink controls must stay side by side", buy, feed)
+			}
+			tea.Target, tea.Bought = scene.Soda, true
+			tea.Cups = &scene.TeaStock{3: 1}
+			check("toy-menu-feed-soda")
+			if m.Find("id:toy-menu-buy-soda").Bounds() != buy || m.Find("id:toy-menu-feed-soda").Bounds() != feed {
+				t.Fatal("buttons jumped after purchase")
+			}
+			tea.Group = scene.MenuSpecial
+			check("toy-menu-recipe-stardust")
+			panel.Page, tea.Selected = scene.MenuBook, scene.Stardust
+			check("toy-tea-stamps")
+			tea.Selected = scene.Nebula
+			check("toy-menu-locate")
+			panel.Page, panel.Trial = scene.MenuWardrobe, "bearphones"
+			check("toy-menu-follow")
+		})
 	}
 }

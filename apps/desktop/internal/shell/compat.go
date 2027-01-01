@@ -10,14 +10,24 @@ import (
 // Keep extensions optional so ordinary Go builds use the published module.
 // The packaging coordinator applies the patches in patches/ for releases.
 type dragView interface{ SetWebDragRegions([]core.Bounds) }
-type transparentView interface{ SetWebTransparent(bool) }
-type webCreatedView interface{ OnWebCreated(*core.Scope, func()) }
 type secondaryTray interface{ OnSecondaryClick(func()) }
+type doubleClickTray interface{ OnDoubleClick(func()) }
 type inactiveWindow interface{ ShowInactive() }
+type nonactivatingWindow interface{ SetNonactivatingPanel(bool) }
 type closeRequester interface{ RequestClose() }
-type focusWindow interface {
-	Focused() bool
-	OnFocus(*core.Scope, func(bool))
+
+// OnWindowBlur observes key-window switches within the same application.
+// Register from the window scope. The initial hidden state is not a blur.
+func OnWindowBlur(cx *core.Scope, onBlur func()) {
+	var focused bool
+	cx.Untrack(func() { focused = cx.Env().WindowFocused() })
+	cx.Effect(func() {
+		wasFocused := focused
+		focused = cx.Env().WindowFocused()
+		if wasFocused && !focused {
+			cx.Untrack(onBlur)
+		}
+	})
 }
 
 // requestClose runs on the graph. The patched path invokes the same
@@ -30,28 +40,9 @@ func (s *Surface) requestClose() {
 	}
 }
 
-func (s *Surface) focused() bool {
-	if w, ok := any(s.window).(focusWindow); ok {
-		return w.Focused()
-	}
-	return s.window.Visible() && !s.options.NoActivate && s.window.Scope().Env().Lifecycle() == core.LifecycleActive
-}
-
 func setDragRegions(ref *core.Ref, regions []core.Bounds) {
 	if v, ok := any(ref).(dragView); ok {
 		v.SetWebDragRegions(regions)
-	}
-}
-
-func transparent(ref *core.Ref) {
-	if v, ok := any(ref).(transparentView); ok {
-		v.SetWebTransparent(true)
-	}
-}
-
-func onWebCreated(ref *core.Ref, cx *core.Scope, fn func()) {
-	if v, ok := any(ref).(webCreatedView); ok {
-		v.OnWebCreated(cx, fn)
 	}
 }
 
@@ -67,11 +58,6 @@ func CanShowInactive() bool {
 	}
 	_, patched := any((*desktop.Window)(nil)).(inactiveWindow)
 	return patched && capabilities().Place && hasInactiveHint()
-}
-
-func supportsTransparency() bool {
-	_, patched := any((*core.Ref)(nil)).(transparentView)
-	return runtime.GOOS == "darwin" || patched
 }
 
 func showInactive(w *desktop.Window, panel bool) {

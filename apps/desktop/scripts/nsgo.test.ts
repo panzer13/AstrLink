@@ -211,7 +211,7 @@ function goTestOutput(args: string[], loginAction = "pass") {
 }
 
 it.each([
-  ["darwin-arm64", null, "TestLoginLaunchHandoff"],
+  ["darwin-arm64", "./internal/platform/macos", "TestNonactivatingWindowPanel"],
   [
     "linux-amd64",
     "./internal/platform/linux",
@@ -220,7 +220,7 @@ it.each([
   [
     "windows-amd64",
     "./internal/platform/windows",
-    "TestWebFocusRespectsNoActivate",
+    "TestWebWithoutRuntimeReportsTheMissingEngine",
   ],
 ])(
   "tests the checkout and only headless NSGo cases on %s",
@@ -280,6 +280,13 @@ it.each([
     const moduleArgs = execute.mock.calls[2][1];
     const filter = new RegExp(moduleArgs[moduleArgs.indexOf("-run") + 1]);
     expect(filter.test("TestShowInactiveNeedsGTKConfirmation")).toBe(true);
+    expect(filter.test("TestWindowFocused")).toBe(true);
+    expect(filter.test("TestOrderFrontKeepsTheDockAnimation")).toBe(
+      platform.startsWith("darwin-"),
+    );
+    expect(filter.test("TestWebStartFailureReportsTheHRESULT")).toBe(
+      platform.startsWith("windows-"),
+    );
     expect(filter.test(regression!)).toBe(true);
     expect(filter.test("TestNativeWindow")).toBe(false);
     expect(clean).toHaveBeenCalledOnce();

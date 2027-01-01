@@ -6,7 +6,12 @@ const bridge = vi.hoisted(() => ({
   builtinToolAction: vi.fn().mockResolvedValue({ configured: false }),
   getImageCompressionTotals: vi.fn().mockRejectedValue(new Error("offline")),
   getRoutingSettings: vi.fn(),
+  getServiceOrder: vi
+    .fn()
+    .mockResolvedValue({ service_ids: ["service_a"], etag: '"order-1"' }),
+  getServicePackages: vi.fn().mockResolvedValue([]),
   updateRoutingSettings: vi.fn(),
+  updateServiceOrder: vi.fn(),
 }));
 vi.mock("./bridge", () => bridge);
 import { RouteManager } from "./RouteManager";
@@ -52,16 +57,13 @@ it("shows default-setting tabs and clears dirty state on unmount under StrictMod
     ).not.toBeNull();
     const tabs = [...container.querySelectorAll('[role="tab"]')];
     expect(tabs.map((tab) => tab.textContent)).toEqual([
-      "请求改写",
-      "重定向",
-      "恢复与重试",
-      "错误规则",
-      "会话粘性",
-      "转发身份",
+      "请求处理",
+      "工具映射",
+      "故障处理",
+      "会话与身份",
     ]);
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
     expect(container.textContent).toContain("请求图片压缩");
-    await act(async () => (tabs[1] as HTMLButtonElement).click());
     expect(container.textContent).toContain("Codex 自动审查");
     expect(container.textContent).not.toContain("astrlink/auto");
     // The redirect editor suggests models from the forwarded services.
@@ -92,7 +94,7 @@ it("shows default-setting tabs and clears dirty state on unmount under StrictMod
     expect(dirty).toHaveBeenLastCalledWith(false);
     await act(async () =>
       tabs
-        .find((tab) => tab.textContent === "恢复与重试")!
+        .find((tab) => tab.textContent === "故障处理")!
         .dispatchEvent(new MouseEvent("click", { bubbles: true })),
     );
     expect(container.textContent).toContain("ABC：失败后换下一家");

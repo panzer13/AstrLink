@@ -64,12 +64,17 @@ export const LIVE_CREW_SCENE_STORAGE_KEY =
   "astrlink.overview.live-crew.scene.v1";
 
 const FRAME_MS = 1000 / 30;
+/** Budget for the overview's cached RGBA bitmaps, including labels and props. */
+const CREW_STAMP_BYTES = 16 * 1024 * 1024;
 /** The model steps in frames no longer than this, as in the demo. */
 const STEP_S = 1 / 30;
 /** How long the scene keeps drawing after the last character left. */
 const SETTLE_S = 1;
 /** How long the milestone banner stays up without motion. */
 const STILL_BANNER_MS = 3500;
+
+const crewClientName: CrewWords["name"] = (client) =>
+  client === "deepseek_harness" ? "dsh" : clientTypeName(client);
 
 function readSceneChoice(): CrewSceneId {
   try {
@@ -142,7 +147,7 @@ export class CrewEngine {
   private stale = true;
   private hasReading = false;
   private seen = "";
-  private words: CrewWords = { failover: "", name: clientTypeName };
+  private words: CrewWords = { failover: "", name: crewClientName };
   private running = false;
   private still = false;
   private frame = 0;
@@ -477,14 +482,16 @@ export class CrewEngine {
 
   private penFor(g: CanvasRenderingContext2D): Pen {
     const fit = this.fit!;
+    const live = g.canvas === this.canvas;
     return new Pen(g, {
+      stampBytes: live ? CREW_STAMP_BYTES : undefined,
       m: fit.m,
       dpr: this.dpr,
       W: fit.W,
       H: this.scene!.H,
       font: this.font,
       palette: this.palette!,
-      host: g.canvas === this.canvas ? this.canvas.parentElement : null,
+      host: live ? g.canvas.parentElement : null,
     });
   }
 
@@ -652,7 +659,7 @@ export const LiveCrew = memo(function LiveCrew({
   useEffect(() => {
     engine.setWords({
       failover: t("overview.liveCrew.failover"),
-      name: clientTypeName,
+      name: crewClientName,
     });
   }, [engine, t]);
 

@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -235,34 +236,6 @@ func TestReloadRetiresEveryPageAndDropsQueuedTraffic(t *testing.T) {
 	}
 }
 
-func testOverlay(t *testing.T, m *nsgotest.App) *Surface {
-	t.Helper()
-	s := worker(m, func() *Surface {
-		return NewWindow("test-overlay", WindowOptions{
-			Width: 1280, Height: 719, X: -1280, Positioned: true, Panel: true, NoActivate: true, Transparent: true, AlwaysOnTop: true,
-		})
-	})
-	if s == nil || len(m.Opened) != 1 {
-		t.Fatal("panel unavailable")
-	}
-	return s
-}
-
-func TestOverlayStartsTransparentWithoutFocusOrPointerCapture(t *testing.T) {
-	m, _, _ := testApp(t)
-	s := testOverlay(t, m)
-	o := m.Opened[0]
-	if o.Kind != nsgotest.SurfacePanel || !o.Hidden || !o.NoAnimation || !o.NoActivate || !o.Transparent || o.PointerEvents != core.WindowPointerNone || !o.Frame.Move || o.Frame.X != -1280 {
-		t.Fatalf("bad overlay %+v", o)
-	}
-	if _, ok := any(s.view).(transparentView); ok {
-		commands := m.Surface("index:0").FindMounted("id:desktop-page").WebCommands
-		if len(commands) == 0 || commands[0].Value != "1" {
-			t.Fatalf("no transparent WebView request: %+v", commands)
-		}
-	}
-}
-
 func TestWebKitGTKMapsOnlyRequestedWindowsBeforeFirstNavigation(t *testing.T) {
 	m, _, _ := testAppOn(t, core.OSLinux)
 	hidden, _ := testWindow(t, m, "main")
@@ -294,6 +267,42 @@ func htmlClose(t *testing.T, m *nsgotest.App, s *Surface) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMinimizeBeforeHide(t *testing.T) {
+	minimize := nsgotest.WindowRequest{Action: nsgotest.WindowMinimize}
+	hide := nsgotest.WindowRequest{Action: nsgotest.WindowHide}
+	for _, tc := range []struct {
+		name, label string
+		os          core.OS
+		minimized   bool
+		want        []nsgotest.WindowRequest
+	}{
+		{"Windows main", "main", core.OSWindows, false, []nsgotest.WindowRequest{minimize, hide}},
+		{"Windows already minimized", "main", core.OSWindows, true, []nsgotest.WindowRequest{hide}},
+		{"Windows inspector", "inspector", core.OSWindows, false, []nsgotest.WindowRequest{hide}},
+		{"macOS main", "main", core.OSMacOS, false, []nsgotest.WindowRequest{hide}},
+		{"Linux main", "main", core.OSLinux, false, []nsgotest.WindowRequest{hide}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, _ := testAppOn(t, tc.os)
+			s, page := testWindow(t, m, tc.label)
+			worker(m, func() bool { s.Show(); return true })
+			if tc.minimized {
+				m.SetWindowEnvironment(tc.label, func(e *core.Environment) { e.Minimized = true })
+			}
+			start := len(page.Window())
+			worker(m, func() bool { s.Hide(); return true })
+			if got := page.Window()[start:]; !slices.Equal(got, tc.want) {
+				t.Fatalf("hide commands = %+v, want %+v", got, tc.want)
+			}
+			start = len(page.Window())
+			worker(m, func() bool { s.Hide(); return true })
+			if slices.Contains(page.Window()[start:], minimize) {
+				t.Fatal("minimizing a hidden window can make it visible again")
+			}
+		})
 	}
 }
 
@@ -362,28 +371,14 @@ func TestPermanentCloseBypassesPolicy(t *testing.T) {
 func TestFocusFollowsKeyWindowAcrossAppAndSystem(t *testing.T) {
 	m, a, r := testApp(t)
 	main, page := testWindow(t, m, "main")
-	if _, ok := any(main.window).(focusWindow); !ok {
-		t.Skip("stock NSGo only reports application activation")
-	}
 	page.PostMessage("id:desktop-page", readyMessage)
 	inspector, ip := testWindow(t, m, "inspector")
 	approval, ap := testWindow(t, m, "approval")
 	ip.PostMessage("id:desktop-page", readyMessage)
 	ap.PostMessage("id:desktop-page", readyMessage)
 	r.events = nil
-	for _, target := range []*Surface{main, inspector, approval, nil, main} {
-		if target == nil {
-			// Simulate another app taking the keyboard.
-			ap.BlurWindow()
-		} else {
-			worker(m, func() bool { target.Focus(); return true })
-			if target == inspector {
-				worker(m, func() bool { approval.ShowInactive(); return true })
-				if !worker(m, approval.IsVisible) {
-					t.Fatal("inactive approval was not mapped")
-				}
-			}
-		}
+	checkFocus := func(target *Surface) {
+		t.Helper()
 		for _, s := range []*Surface{main, inspector, approval} {
 			ctx := bridge.ContextWithCaller(t.Context(), s.page.caller)
 			got := worker(m, func() bool {
@@ -395,6 +390,22 @@ func TestFocusFollowsKeyWindowAcrossAppAndSystem(t *testing.T) {
 			}
 		}
 	}
+	for _, target := range []*Surface{main, inspector, approval} {
+		worker(m, func() bool { target.Focus(); return true })
+		if target == inspector && worker(m, CanShowInactive) {
+			worker(m, func() bool { approval.ShowInactive(); return true })
+			if !worker(m, approval.IsVisible) {
+				t.Fatal("inactive approval was not mapped")
+			}
+		}
+		checkFocus(target)
+	}
+	// Simulate another application taking the keyboard and giving it back.
+	ap.BlurWindow()
+	checkFocus(nil)
+	page.FocusWindow()
+	checkFocus(main)
+
 	var mainFocus []bool
 	for _, e := range r.events {
 		if e.caller == main.page.caller && e.name == bridge.EventWindowFocus {
@@ -524,7 +535,11 @@ func reportUnavailable(m *nsgotest.App, s *Surface, page *nsgotest.Surface, caus
 		host.FailWebInit("id:desktop-page", cause)
 	} else {
 		m.Post(func() {
-			s.webError(&core.WebError{Message: cause.Error(), Err: errors.Join(errors.ErrUnsupported, cause)})
+			err := cause
+			if !errors.Is(err, core.ErrWebEngineMissing) {
+				err = errors.Join(errors.ErrUnsupported, cause)
+			}
+			s.webError(&core.WebError{Message: cause.Error(), Err: err})
 		})
 	}
 	m.Settle()
@@ -535,7 +550,7 @@ func TestMissingRuntimeWaitsForForegroundRequest(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, a, _ := testAppOn(t, platform)
 			s, page := testWindow(t, m, "main")
-			reportUnavailable(m, s, page, errors.New(name+" missing"))
+			reportUnavailable(m, s, page, core.ErrWebEngineMissing)
 			m.Advance(11 * time.Second)
 			if !s.fatalInit || s.failureQueued || s.shown || s.window.Visible() || len(m.Notifications) != 0 || m.Quits != 0 {
 				t.Fatal("hidden login must retain the error without showing or quitting")
@@ -679,108 +694,6 @@ func TestQueuedFailureCannotConsumeNewForegroundRequest(t *testing.T) {
 	}
 }
 
-func TestFatalOverlayWebViewFailureClosesWithoutPresentation(t *testing.T) {
-	t.Run("WebView2", func(t *testing.T) { testFailedOverlay(t, core.OSWindows) })
-	t.Run("WebKitGTK", func(t *testing.T) { testFailedOverlay(t, core.OSLinux) })
-}
-
-func testFailedOverlay(t *testing.T, platform core.OS) {
-	t.Helper()
-	m, a, _ := testAppOn(t, platform)
-	s := testOverlay(t, m)
-	page := m.Surface("index:0")
-	outcome := make(chan string, 2)
-	worker(m, func() bool {
-		s.OnClosed(func() { outcome <- "closed" })
-		s.OnReadyToShow(func() { s.ShowInactive(); outcome <- "presented" })
-		return true
-	})
-	// Give a premature ShowInactive a chance to reach the backend before
-	// it reports the permanent failure from its first WebView configuration.
-	drainWindowCallbacks(m, a)
-	if s.window.Visible() || s.shown || len(outcome) != 0 || page.Config().PointerEvents != core.WindowPointerNone {
-		t.Fatal("overlay presented or captured input before native WebView creation")
-	}
-	reportUnavailable(m, s, page, errors.New("web runtime missing"))
-	m.WaitUntil(time.Second, func() bool { return len(outcome) != 0 })
-	if got := <-outcome; got != "closed" {
-		t.Fatalf("failed overlay was %s", got)
-	}
-	if !s.fatalInit || s.shown || s.ready != nil || s.stopDeadline != nil || s.window.Visible() || !s.window.Closed() {
-		t.Fatal("failed overlay kept a window or a presentation request")
-	}
-	if !s.IsDestroyed() || !s.listeners.Disposed() || a.windows[s.Label] != nil || len(m.Surfaces()) != 0 {
-		t.Fatal("failed overlay did not run normal close cleanup")
-	}
-	for _, cmd := range page.Window() {
-		if cmd.Action == nsgotest.WindowShow || cmd.Action == nsgotest.WindowOrderFront {
-			t.Fatal("failed overlay sent a native presentation command")
-		}
-		if cmd.Action == nsgotest.WindowSetPointerEvents && cmd.PointerEvents != core.WindowPointerNone {
-			t.Fatal("failed overlay captured the pointer")
-		}
-	}
-	if len(m.Notifications) != 0 || m.Quits != 0 || a.ctx.Err() != nil {
-		t.Fatal("failed overlay interrupted the gateway")
-	}
-}
-
-func TestWebKitGTKOverlayMapsAfterCreationBeforeNavigation(t *testing.T) {
-	m, a, _ := testAppOn(t, core.OSLinux)
-	s := testOverlay(t, m)
-	page := m.Surface("index:0")
-	host, ok := any(page).(interface{ CreateWeb(string) })
-	if !ok {
-		t.Skip("stock NSGo has no WebView creation event")
-	}
-	worker(m, func() bool { s.OnReadyToShow(s.ShowInactive); return true })
-	drainWindowCallbacks(m, a)
-	if s.webCreated || s.shown || s.window.Visible() || s.stopDeadline != nil {
-		t.Fatal("overlay mapped before WebKitGTK created its widget")
-	}
-	host.CreateWeb("id:desktop-page")
-	drainWindowCallbacks(m, a)
-	if !s.webCreated || !s.shown || !s.window.Visible() || s.foreground || s.focused() || s.page != nil {
-		t.Fatal("overlay must map without activation before the first navigation")
-	}
-	page.Navigate("id:desktop-page", core.WebNavigation{URL: buildinfo.AppOrigin + "/"})
-	page.PostMessage("id:desktop-page", readyMessage)
-	drainWindowCallbacks(m, a)
-	if s.page == nil || !s.page.ready || s.fatalInit || s.IsDestroyed() {
-		t.Fatal("mapped overlay did not complete the handshake")
-	}
-	shows := 0
-	for _, cmd := range page.Window() {
-		switch cmd.Action {
-		case nsgotest.WindowShow:
-			shows++
-		case nsgotest.WindowOrderFront:
-			t.Fatal("overlay requested activation")
-		}
-	}
-	if shows != 1 {
-		t.Fatalf("got %d native show requests, want one", shows)
-	}
-}
-
-func TestFailedOverlayRejectsExplicitPresentation(t *testing.T) {
-	for name, present := range map[string]func(*Surface){
-		"show": (*Surface).Show, "inactive": (*Surface).ShowInactive, "focus": (*Surface).Focus,
-	} {
-		t.Run(name, func(t *testing.T) {
-			m, _, _ := testAppOn(t, core.OSWindows)
-			s := testOverlay(t, m)
-			// A synchronous mount failure can set fatalInit before OnReadyToShow.
-			m.Post(func() { s.fatalInit = true })
-			m.Settle()
-			worker(m, func() bool { present(s); return true })
-			if s.window.Visible() || !s.IsDestroyed() || m.Quits != 0 || len(m.Notifications) != 0 {
-				t.Fatal("explicit presentation retained or showed a failed overlay")
-			}
-		})
-	}
-}
-
 func TestFatalWebViewErrorAfterDeadlineOrLinuxMapping(t *testing.T) {
 	for name, platform := range map[string]core.OS{"deadline": core.OSWindows, "mapped": core.OSLinux} {
 		t.Run(name, func(t *testing.T) {
@@ -826,28 +739,16 @@ func TestWebViewFailureDoesNotQuitForSecondaryOrRecoverableErrors(t *testing.T) 
 	}
 }
 
-func TestWebViewBackgroundTracksAppearanceAndPreservesTransparentPanels(t *testing.T) {
+func TestWebViewBackgroundTracksAppearance(t *testing.T) {
 	m, _, _ := testAppOn(t, core.OSWindows)
 	_, page := testWindow(t, m, "main")
-	panel := worker(m, func() *Surface {
-		return NewWindow("overlay-web", WindowOptions{
-			Panel: true, Transparent: true, NoActivate: true, Width: 300, Height: 200,
-		})
-	})
-	if panel == nil {
-		t.Fatal("missing transparent panel")
-	}
-	panelSurface := m.Surface("index:1")
-
 	check := func(want core.Color) {
 		t.Helper()
 		got := page.FindMounted("id:desktop-page").Style.Background
 		if got != want {
 			t.Fatalf("opaque desktop-page background = %#08x, want %#08x", uint32(got), uint32(want))
 		}
-		if transparentBg := panelSurface.FindMounted("id:desktop-page").Style.Background; transparentBg != 0 {
-			t.Fatalf("transparent panel background = %#08x, want 0", uint32(transparentBg))
-		}
+
 	}
 
 	check(nativeui.Theme(false).Background)

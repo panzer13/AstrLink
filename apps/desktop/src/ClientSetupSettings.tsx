@@ -1,9 +1,10 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { CodexModelMenu } from "./CodexModelMenu";
 import type { CodexModelReasoning } from "./native-host/bindings";
 
 import { Field } from "@/components/Field";
 import { FormMessage } from "@/components/FormMessage";
+import { HelpPopover } from "@/components/HelpPopover";
 import { ModelChecklist } from "@/components/ModelChecklist";
 import { ModelSelect } from "@/components/ModelSelect";
 import { ChevronDown, SquarePen } from "@/components/icons";
@@ -17,6 +18,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import {
   Popover,
   PopoverContent,
@@ -34,18 +37,24 @@ import { cn } from "@/lib/utils";
 
 import {
   configModels,
+  gatewayModelId,
   maxListModels,
   type ClientCatalogEntry,
 } from "./client-config-model";
 import {
   autoFillClaude,
+  claudeWindowEdit,
+  clientNeedsStreaming,
   modelService,
   piLimit,
   requiredEntry,
   type ModelCatalog,
   type ModelDraft,
 } from "./client-delivery-model";
-import type { ConversionEngineCapability } from "./core-model";
+import {
+  networkClientURL,
+  type ConversionEngineCapability,
+} from "./core-model";
 import { i18n } from "./i18n";
 import { protocolLabel } from "./service-presets";
 
@@ -54,6 +63,79 @@ const piDefaults = { contextWindow: 128000, maxTokens: 16384 } as const;
 
 /** The Select value standing for a blank effort; Radix reserves "". */
 const defaultEffort = "default";
+
+/** The address written into one config. Keep a missing IP visible until
+ * the user chooses its replacement, including when LAN access is off. */
+export function ClientAddressField({
+  inferenceURL,
+  addresses,
+  ip,
+  target,
+  disabled,
+  onChange,
+}: {
+  inferenceURL: string;
+  addresses: ReadonlyMap<string, string>;
+  ip: string;
+  target?: string;
+  disabled: boolean;
+  onChange: (ip: string) => void;
+}) {
+  const t = i18n.t.bind(i18n);
+  const port = Number(new URL(inferenceURL).port || 80);
+  const targetID = useId();
+  const id = target ? targetID : "client-setup-address";
+  const label = [target, t("overview.apiAddress")].filter(Boolean).join(" · ");
+  const missing = ip !== "" && !addresses.has(ip);
+  const option = (
+    value: string,
+    url: string,
+    hint: string,
+    unavailable = false,
+  ) => (
+    <SelectItem key={value} value={value} disabled={unavailable}>
+      <span className="min-w-0 truncate font-mono text-xs" title={url}>
+        {url}
+      </span>
+      <span className="max-w-32 truncate text-xs text-muted-foreground">
+        {hint}
+      </span>
+    </SelectItem>
+  );
+  return (
+    <Field
+      className="min-w-0 @[420px]/pane:flex-row @[420px]/pane:items-center @[420px]/pane:gap-3"
+      label={label}
+      htmlFor={id}
+    >
+      <Select
+        disabled={disabled}
+        value={ip || "local"}
+        onValueChange={(value) => {
+          if (value) onChange(value === "local" ? "" : value);
+        }}
+      >
+        <SelectTrigger
+          id={id}
+          aria-label={label}
+          aria-invalid={missing}
+          className="w-full min-w-0 @[420px]/pane:flex-1 *:data-[slot=select-value]:min-w-0"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {option("local", inferenceURL, t("clientSetup.placeLocal"))}
+          {missing
+            ? option(ip, ip, t("clientSetup.addressUnavailable"), true)
+            : null}
+          {Array.from(addresses, ([address, name]) =>
+            option(address, networkClientURL(address, port), name),
+          )}
+        </SelectContent>
+      </Select>
+    </Field>
+  );
+}
 
 /**
  * One client's model settings. Every edit is committed as it happens, so a
@@ -91,15 +173,16 @@ export function ClientSettingsForm({
 }) {
   const t = i18n.t.bind(i18n);
   const client = entry.id;
+  const needsStreaming = clientNeedsStreaming(client);
   const label = entry.name;
   const entryOf = (model: string) =>
     model
       ? requiredEntry(
           catalog,
-          model,
+          gatewayModelId(client, model),
           protocolOf(model),
           engine,
-          client === "pi",
+          needsStreaming,
         )
       : undefined;
   const entryBadge = (model: string) =>
@@ -160,6 +243,8 @@ export function ClientSettingsForm({
               ?.levels.includes(draft.reasoningEffort)
           )
             onEdit({ model: value, reasoningEffort: "" });
+          else if (client === "claude" && /\[1m\]$/i.test(value.trim()))
+            onEdit({ [field]: value, claude1m: true });
           else onEdit({ [field]: value });
         }}
         optionAdornment={optionAdornment}
@@ -173,7 +258,7 @@ export function ClientSettingsForm({
   // Each provider needing an entry is named once, for every model written.
   const written =
     client === "claude"
-      ? configModels({
+      ? configModels(client, {
           model: draft.model,
           haikuModel: draft.haikuModel,
           sonnetModel: draft.sonnetModel,
@@ -274,7 +359,7 @@ export function ClientSettingsForm({
           model,
           protocolOf(model),
           engine,
-          client === "pi",
+          needsStreaming,
         )?.name,
         locked: model === draft.model.trim(),
         adornment: (
@@ -300,10 +385,27 @@ export function ClientSettingsForm({
     body = (
       <>
         <div className="grid gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="flex-1 text-xs font-medium text-text-secondary">
               {t("clientSetup.models")}
             </span>
+            <div className="flex items-center gap-1.5">
+              <Switch
+                id="client-setup-claude-1m"
+                size="sm"
+                disabled={disabled}
+                checked={draft.claude1m}
+                onCheckedChange={(checked) =>
+                  onEdit(claudeWindowEdit(draft, checked))
+                }
+              />
+              <Label htmlFor="client-setup-claude-1m" className="text-xs">
+                {t("clientSetup.claude1m")}
+              </Label>
+              <HelpPopover inDialog label={t("clientSetup.claude1mHelp")}>
+                {t("clientSetup.claude1mHint")}
+              </HelpPopover>
+            </div>
             <Button
               disabled={disabled || candidates.length === 0}
               onClick={() => onEdit(autoFillClaude(candidates))}
@@ -561,6 +663,11 @@ export function ClientSettingsForm({
   } else {
     body = (
       <>
+        {client === "claude_desktop" && (
+          <FormMessage tone="notice">
+            {t("clientSetup.claudeDesktopHint")}
+          </FormMessage>
+        )}
         {modelField(
           "model",
           t("clientSetup.defaultModel"),
@@ -578,6 +685,11 @@ export function ClientSettingsForm({
               </span>
             ) : null}
           </div>
+          {written.length > maxListModels && (
+            <FormMessage tone="error">
+              {t("clientSetup.modelListLimit", { count: maxListModels })}
+            </FormMessage>
+          )}
           {checklist}
           {catalogStatus !== "ready" ? (
             <p className="text-xs text-muted-foreground">{catalogHint}</p>

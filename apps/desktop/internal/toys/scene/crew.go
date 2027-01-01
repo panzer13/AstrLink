@@ -159,7 +159,7 @@ func (e *PetEngine) account(r conversation, next map[string]int64) bool {
 		if !baseline && at > previous {
 			// A reply can arrive just before midnight and be polled just
 			// after it. The cupboard is independent of the daily counters.
-			e.advanceTea(1, answer.tokens)
+			e.creditTea(answer.tokens)
 			e.countReply(at, r.client)
 		}
 		latest = max(latest, at)
@@ -325,6 +325,6 @@ func (e *PetEngine) chooseClient() {
 	e.dropBubbles(func(b bubble) bool { return b.kind == SpeechCompanion })
 	e.memo.Character = next
 	e.memo.CharacterTouched = true
-	e.dirty = true
+	e.markDirty()
 	e.keepOn()
 }

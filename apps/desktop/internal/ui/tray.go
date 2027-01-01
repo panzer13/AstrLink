@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/astrlink/desktop/internal/prefs"
 	"github.com/QuantumNous/astrlink/desktop/internal/raw"
 	"github.com/QuantumNous/astrlink/desktop/internal/shell"
+	"github.com/QuantumNous/astrlink/desktop/internal/ui/traypanel"
 	"github.com/QuantumNous/astrlink/desktop/internal/widget"
 )
 
@@ -135,6 +136,7 @@ type trayController struct {
 	presented               bool
 	presentation            uint64
 	acpTurns, acpConfigs    int
+	credentialPending       *traypanel.PendingCredential
 	copyFeedback, copyError bool
 	copyGeneration          uint64
 	copyTail                <-chan struct{}
@@ -212,6 +214,7 @@ func (t *trayController) start(ctx context.Context) {
 		options.Menu, menuKey = t.menu(model)
 	} else {
 		options.Click = t.toggle
+		options.DoubleClick = t.openMain
 	}
 	tray, err := shell.NewTray(options)
 	if err != nil {
@@ -527,12 +530,16 @@ func (t *trayController) closing() {
 
 // ---- Actions ----
 
+func (t *trayController) openMain() {
+	t.hide()
+	t.a.ShowMain()
+}
+
 // perform runs an action the popover asks for.
 func (t *trayController) perform(action TrayAction) error {
 	switch action.Kind {
 	case TrayOpen:
-		t.hide()
-		t.a.ShowMain()
+		t.openMain()
 	case TrayNavigate:
 		t.hide()
 		t.navigate(action.Page)

@@ -37,7 +37,9 @@ func start(t *testing.T, m *Model) *fixture {
 	record := func(name string) func() { return func() { f.log = append(f.log, name) } }
 	actions := Actions{OpenMain: record("open"), OpenSettings: record("settings"), Close: record("close"), Quit: record("quit"), Refresh: record("refresh"), CopyURL: record("copy"),
 		StartCore: record("start"), RestartCore: record("restart"), StopCore: record("stop"), OpenFailures: record("failures"), OpenPrivacy: record("privacy"),
-		OpenACPActivity: record("activity"), OpenACPChanges: record("changes"), OpenRawAccess: record("raw"), RevokeRawGrant: func(id string) { record("revoke:" + id)() }}
+		OpenACPActivity: record("activity"), OpenACPChanges: record("changes"), OpenRawAccess: record("raw"),
+		OpenCredentialApproval: record("cred_open"), DenyCredentialApproval: record("cred_deny"),
+		RevokeRawGrant: func(id string) { record("revoke:" + id)() }}
 	f.App = nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return Mount(cx, &initial, actions, func(update func(*Model), reset func()) { f.update, f.reset = update, reset })
 	}, nsgotest.Size(360, 720), nsgotest.Environment(env(false)), nsgotest.WallTime(fixed))
@@ -72,6 +74,28 @@ func ready() Model {
 	}
 }
 
+func TestTrayRefreshKeepsFocusAndIgnoresRepeatPresses(t *testing.T) {
+	m := ready()
+	f := start(t, &m)
+	const id = "id:tray.refresh"
+	f.Focus(id)
+	m.Refreshing = true
+	f.set(m)
+	if b := f.Find(id); !b.Focused || !b.Props.Busy || b.Props.Disabled {
+		t.Fatal("busy refresh should stay focused")
+	}
+	f.Key("Enter")
+	f.check(t)
+	m.Refreshing = false
+	f.set(m)
+	f.Key("Enter")
+	f.check(t, "refresh")
+	m.Refreshing = true
+	f.set(m)
+	f.Press(id)
+	f.check(t)
+}
+
 func TestSmallViewport(t *testing.T) {
 	m := ready()
 	m.MaxWidth, m.MaxHeight = 300, 320
@@ -91,6 +115,32 @@ func TestSmallViewport(t *testing.T) {
 	f.FindMounted("id:tray.plan.s1.w5")
 	f.Press("id:tray.quit")
 	f.check(t, "quit")
+}
+
+func TestOpenMainLabelFitsCompactToolbar(t *testing.T) {
+	for _, locale := range []prefs.Locale{prefs.LocaleZhCN, prefs.LocaleEn, prefs.LocaleJa} {
+		t.Run(string(locale), func(t *testing.T) {
+			m := ready()
+			m.Locale, m.MaxWidth, m.MaxHeight = locale, 300, 320
+			f := start(t, &m)
+			label := prefs.T(locale, "tray.open")
+			button := f.Find("id:tray.open")
+			text := f.Find("text:" + label)
+			if button.Props.Label != label || text.Parent != button || text.Frame.Size.Width <= 0 {
+				t.Fatal(f.Dump())
+			}
+			right := core.Points(0)
+			for _, id := range []string{"open", "settings", "quotas", "refresh", "close"} {
+				b := f.Find("id:tray." + id).Bounds()
+				if b.Origin.X < right || b.Origin.X+b.Size.Width > 300 || b.Size.Height != 28 {
+					t.Fatal(f.Dump())
+				}
+				right = b.Origin.X + b.Size.Width
+			}
+			f.Press("id:tray.open")
+			f.check(t, "open")
+		})
+	}
 }
 
 func TestPhases(t *testing.T) {
@@ -189,7 +239,7 @@ func TestActionsAndReactiveAppearance(t *testing.T) {
 	m.Refreshing = true
 	f.set(m)
 	if f.Find("id:tray.copy.feedback").Text != m.CopyFeedback ||
-		!f.Find("id:tray.refresh").Props.Disabled ||
+		!f.Find("id:tray.refresh").Props.Busy ||
 		f.Find("id:tray.settings").Props.Label != prefs.T(m.Locale, "tray.settings") ||
 		f.Find("id:tray.root").Style.Background != nativeui.Theme(false).Popover {
 		t.Fatal(f.Dump())
@@ -383,6 +433,31 @@ func TestGrantsAndACP(t *testing.T) {
 	f.set(m)
 	if f.Exists("id:tray.acp.activity") || f.Exists("id:tray.acp.changes") {
 		t.Fatal("stale ACP pending")
+	}
+}
+
+func TestPendingCredentialCard(t *testing.T) {
+	expiry := fixed.Add(95 * time.Second)
+	m := Model{
+		Locale: prefs.LocaleEn, Phase: PhaseStopped,
+		PendingCredential: &PendingCredential{ID: "req1", Agent: "Claude Code", Host: "api.stripe.com", Scheme: "bearer", ExpiresAt: &expiry},
+	}
+	f := start(t, &m)
+	if !f.Exists("id:tray.credential.pending") || !f.Exists("text:Claude Code → api.stripe.com") ||
+		f.Find("id:tray.credential.timer").Text != "1:35" {
+		t.Fatal(f.Dump())
+	}
+	f.Advance(time.Second)
+	if f.Find("id:tray.credential.timer").Text != "1:34" {
+		t.Fatal("tray credential countdown did not tick")
+	}
+	f.Press("id:tray.credential.open")
+	f.Press("id:tray.credential.deny")
+	f.check(t, "cred_open", "cred_deny")
+	m.PendingCredential = nil
+	f.set(m)
+	if f.Exists("id:tray.credential.pending") {
+		t.Fatal("pending credential card did not clear")
 	}
 }
 

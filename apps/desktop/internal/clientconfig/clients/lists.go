@@ -2,13 +2,48 @@ package clients
 
 import (
 	"fmt"
+	"strings"
 
+	"github.com/QuantumNous/astrlink/core/contract"
 	cc "github.com/QuantumNous/astrlink/desktop/internal/clientconfig"
 	"github.com/QuantumNous/astrlink/desktop/internal/clientconfig/format"
 )
 
 // Lists in JSON files that hold the user's entries beside AstrLink's, read
 // and written as AstrLink's entries alone.
+
+// Droid and TRAE have no provider group. Preserve legacy loopback detection,
+// but never claim another network provider just because its key starts with
+// astr_. Both the address and the key must match the previous write.
+func ownedEndpoint(record *cc.Record, address, key string) bool {
+	if record != nil {
+		return address == record.BaseURL && cc.SHA256Hex(key) == record.TokenSHA256
+	}
+	return strings.HasPrefix(key, "astr_") &&
+		(strings.HasPrefix(address, "http://127.0.0.1:") || strings.HasPrefix(address, "http://localhost:"))
+}
+
+// The config encoders represent arrays as []any, including string arrays.
+func stringValues(items []string) []any {
+	out := make([]any, len(items))
+	for i, item := range items {
+		out[i] = item
+	}
+	return out
+}
+
+// tokenCost maps published USD rates per million tokens to the names
+// used by a client. Only Pi requires both cache rates to be present.
+func tokenCost(cost contract.ModelRates, readKey, writeKey string) map[string]any {
+	out := map[string]any{"input": format.Number(format.FormatFloat(*cost.Input)), "output": format.Number(format.FormatFloat(*cost.Output))}
+	if cost.CacheRead != nil {
+		out[readKey] = format.Number(format.FormatFloat(*cost.CacheRead))
+	}
+	if cost.CacheWrite != nil {
+		out[writeKey] = format.Number(format.FormatFloat(*cost.CacheWrite))
+	}
+	return out
+}
 
 // field is the string an entry holds at name.
 func field(entry any, name string) (string, bool) {

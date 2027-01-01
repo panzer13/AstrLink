@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/QuantumNous/astrlink/core/contract"
 	"github.com/QuantumNous/astrlink/desktop/internal/agents"
 	"github.com/QuantumNous/astrlink/desktop/internal/bridge"
 	cc "github.com/QuantumNous/astrlink/desktop/internal/clientconfig"
@@ -81,12 +82,35 @@ func (g clientGateway) ListAccessTokens(ctx context.Context) (json.RawMessage, e
 	return g.tokens.ListAccessTokens(ctx)
 }
 
+// A saved change waiting for a restart cannot authorize a network write.
+func clientNetworkActive(snapshot core.Snapshot) bool {
+	return snapshot.Phase == core.PhaseReady && snapshot.Ready != nil &&
+		snapshot.InferenceListenActive != nil && *snapshot.InferenceListenActive == prefs.ListenAllInterfaces
+}
+
+// If address discovery fails, leave local configs available.
+func (g clientGateway) NetworkAddresses(ctx context.Context) []contract.NetworkAddress {
+	manager := g.host.CoreManager()
+	if manager == nil {
+		return nil
+	}
+	if !clientNetworkActive(manager.Snapshot()) {
+		return nil
+	}
+	raw, err := g.tokens.ListNetworkAddresses(ctx)
+	var response contract.NetworkAddressesResponse
+	if err != nil || json.Unmarshal(raw, &response) != nil || !clientNetworkActive(manager.Snapshot()) {
+		return nil
+	}
+	return response.Addresses
+}
+
 func (g clientGateway) RevealAccessToken(ctx context.Context, tokenID string) (string, error) {
 	return control.RevealAccessToken(ctx, g.host, tokenID)
 }
 
-func (g clientGateway) ModelMetadataForModels(ctx context.Context, tokenID string, models []string) (map[string]json.RawMessage, error) {
-	return g.pricing.ResolveCodexModels(ctx, tokenID, models)
+func (g clientGateway) ResolveModels(ctx context.Context, query contract.ModelMetadataQuery) (map[string]json.RawMessage, error) {
+	return control.ResolveModels(ctx, g.pricing.API, query)
 }
 
 func (g clientGateway) GeminiValidatedRejections(ctx context.Context, tokenID string, models []string) ([]string, error) {
@@ -97,19 +121,11 @@ func (g clientGateway) CodexModels(ctx context.Context, tokenID, inferenceURL st
 	return g.catalog.Load(ctx, g, tokenID, inferenceURL, models)
 }
 
-func (g clientGateway) ModelMetadata(ctx context.Context, model string) (json.RawMessage, error) {
-	input, err := json.Marshal(map[string]string{"model": model})
-	if err != nil {
-		return nil, err
-	}
-	return g.pricing.Pricing(ctx, "model", nil, input)
-}
-
 // Clients writes and removes the config files of the coding clients,
 // previews and copies their setups, and checks what reaches the gateway.
 type Clients struct {
 	host    *host.Host
-	gateway cc.Gateway
+	gateway cc.SetupGateway
 	// writeClipboard puts text on the system clipboard (Host.WriteClipboard).
 	writeClipboard func(text string) error
 }
@@ -156,8 +172,11 @@ func (c Clients) ClientConfigStatus(ctx context.Context, inferenceURL *string) (
 		WSLLocalhost: wsl.LocalhostShared(homes.Host),
 		Installed:    cc.Installed(agents.OpensLinks),
 	}
+	if url != "" {
+		overview.NetworkAddresses = c.gateway.NetworkAddresses(ctx)
+	}
 	for _, home := range homes.All() {
-		statuses, err := cc.Status(home, url, tokens)
+		statuses, err := cc.Status(home, url, tokens, overview.NetworkAddresses...)
 		if err != nil {
 			distribution := home.Distribution()
 			if distribution == "" {
@@ -240,7 +259,7 @@ func (c Clients) ApplyClientConfigs(ctx context.Context, tokenID *string, infere
 
 // PreviewClientConfigChanges is what writing or removing one client's
 // config would change, with the token shown as its hint.
-func (c Clients) PreviewClientConfigChanges(ctx context.Context, tokenID *string, client cc.Client, target, distribution *string, action cc.Action, models *cc.Models, inferenceURL string) (*cc.Preview, error) {
+func (c Clients) PreviewClientConfigChanges(ctx context.Context, tokenID *string, client cc.Client, target, distribution *string, action cc.Action, models *cc.Models, inferenceURL, networkIP string) (*cc.Preview, error) {
 	if err := validClient(client); err != nil {
 		return nil, err
 	}
@@ -256,7 +275,7 @@ func (c Clients) PreviewClientConfigChanges(ctx context.Context, tokenID *string
 	if err != nil {
 		return nil, err
 	}
-	return cc.PreviewChanges(ctx, c.gateway, homes, tokenID, place, distribution, action, models, inferenceURL)
+	return cc.PreviewChanges(ctx, c.gateway, homes, tokenID, place, distribution, action, models, inferenceURL, networkIP)
 }
 
 // RemoveClientConfig removes AstrLink's config from one client, putting
@@ -349,12 +368,13 @@ func syncClientConfigs(h *host.Host, gateway clientGateway) {
 	if manager == nil {
 		return
 	}
-	synced := ""
+	var synced uint64
 	for {
 		view, changed := manager.View()
-		if view.Phase == core.PhaseReady && view.InferenceURL != nil && *view.InferenceURL != synced {
-			synced = *view.InferenceURL
-			if err := syncHomes(gateway, synced); err != nil {
+		if view.Phase == core.PhaseReady && view.InferenceURL != nil && view.Generation != synced {
+			// A new Core may answer different interfaces on the same port.
+			synced = view.Generation
+			if err := syncHomes(gateway, *view.InferenceURL); err != nil {
 				fmt.Fprintf(os.Stderr, "failed to update client configs for the gateway address: %v\n", err)
 				if store := h.PreferencesStore(); store != nil {
 					store.ReportWarning(prefs.T(store.Values().Locale, "host.clientConfig.syncFailed", "error", err.Error()))
@@ -379,8 +399,9 @@ func syncHomes(gateway clientGateway, inferenceURL string) error {
 		return err
 	}
 	var failures []string
+	addresses := gateway.NetworkAddresses(context.Background())
 	for _, home := range homes.All() {
-		if err := cc.Sync(home, inferenceURL, tokens); err != nil {
+		if err := cc.Sync(home, inferenceURL, tokens, addresses...); err != nil {
 			failures = append(failures, err.Error())
 		}
 	}

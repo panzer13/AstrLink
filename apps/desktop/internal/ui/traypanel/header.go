@@ -4,35 +4,43 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 
 	"github.com/QuantumNous/astrlink/desktop/internal/nativeui"
 )
 
+// Disabling a button drops keyboard focus in NSGo. A refresh is temporary:
+// keep the button focused and ignore repeat presses until the read finishes.
+func (v panel) refreshButton(cx *core.Scope, palette nativeui.Palette, id, label string) base.Button {
+	b := nativeui.IconButton(cx, palette, nativeui.IconButtonProps{
+		TestID: id, Label: label, Icon: lucide.RefreshCw,
+		OnPress: func() {
+			if m := v.model.Get(); m.Phase == PhaseReady && !m.Refreshing && v.actions.Refresh != nil {
+				v.actions.Refresh()
+			}
+		},
+	})
+	b.Disabled = func() bool { return v.model.Get().Phase != PhaseReady }
+	b.Busy = func() bool { return v.model.Get().Refreshing }
+	b.Style.AriaBusy = b.Style.Disabled
+	return b
+}
+
 func (v panel) header(cx *core.Scope) core.Node {
 	statusState := core.NewMemoFunc(cx, v.model.Get, func(a, b *Model) bool {
 		return a.Phase == b.Phase && a.StatusText == b.StatusText && a.StatusTone == b.StatusTone
 	})
-	refreshing := core.NewMemo(cx, func() bool { m := v.model.Get(); return m.Refreshing || m.Phase != PhaseReady })
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		a := v.look.Get()
 		p := a.Palette
-		title := line("AstrLink", p.Font.Base, p.Foreground)
-		title.Style = title.Style.Merge(flexible())
-		title.Style.FontWeight = core.FontWeightSemibold
-		title.MaxLines = 1
-		refresh := nativeui.IconButton(cx, p, nativeui.IconButtonProps{
-			TestID: "tray.refresh", Label: a.t("tray.refresh"),
-			Icon: lucide.RefreshCw, OnPress: v.actions.Refresh,
+		open := nativeui.ActionButton(cx, p, nativeui.ActionButtonProps{
+			TestID: "tray.open", Label: a.t("tray.open"), Variant: nativeui.Primary,
+			Icon: lucide.AppWindow, OnPress: v.actions.OpenMain,
 		})
-		refresh.Disabled = refreshing.Get
-		toolbar := row(2, title,
-			nativeui.IconButton(cx, p, nativeui.IconButtonProps{
-				TestID: "tray.open", Label: a.t("tray.open"),
-				Icon:    lucide.ArrowUpRight,
-				OnPress: v.actions.OpenMain,
-			}),
+		refresh := v.refreshButton(cx, p, "tray.refresh", a.t("tray.refresh"))
+		toolbar := row(2, open, core.View{Style: flexible()},
 			nativeui.IconButton(cx, p, nativeui.IconButtonProps{
 				TestID: "tray.settings", Label: a.t("tray.settings"),
 				Icon:    lucide.Settings,

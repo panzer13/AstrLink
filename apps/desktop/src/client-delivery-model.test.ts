@@ -3,9 +3,12 @@ import { describe, expect, it } from "vitest";
 import type { ClientConfigStatus } from "./client-config-model";
 import {
   autoFillClaude,
+  claudeWindowEdit,
   defaultModel,
   checkedByDefault,
+  clientCandidates,
   clientMatches,
+  clientNeedsStreaming,
   draftModels,
   draftProblem,
   homeKey,
@@ -93,12 +96,14 @@ describe("Claude Code model names", () => {
       haikuModel: "claude-haiku-4-5",
       sonnetModel: "claude-sonnet-5",
       opusModel: "claude-opus-5-5",
+      fableModel: "",
     });
     expect(autoFillClaude(["gpt-5.6"])).toEqual({
       model: "",
       haikuModel: "",
       sonnetModel: "",
       opusModel: "",
+      fableModel: "",
     });
   });
 
@@ -121,6 +126,7 @@ describe("Claude Code model names", () => {
       haikuModel: "claude-haiku-5-5",
       sonnetModel: "claude-sonnet-5-5",
       opusModel: "claude-opus-5-5",
+      fableModel: "claude-fable-5-2",
     });
     expect(newestModel(anthropic, "fable")).toBe("claude-fable-5-2");
     const copilot = [
@@ -131,6 +137,104 @@ describe("Claude Code model names", () => {
     expect(newestModel(copilot, "fable")).toBe("claude-fable-5.2");
     expect(newestModel(copilot, "haiku")).toBe("claude-haiku-4.5");
   });
+
+  it("keeps 1M independent of the model suggestions and clears old suffixes when disabled", () => {
+    const entry = {
+      id: "claude",
+      list: false,
+      protocols: ["anthropic.messages"],
+    };
+    const current = initialDraft(
+      status({
+        models: {
+          model: "claude-opus-4-6[1m]",
+          opusModel: "claude-opus-4-6[1M]",
+          subagentModel: "my-alias[1m]",
+          claude1m: true,
+        },
+      }),
+      [],
+    );
+    const filled = {
+      ...current,
+      ...autoFillClaude([
+        "claude-sonnet-4-6[1m]",
+        "claude-sonnet-5",
+        "claude-opus-4-6",
+        "claude-fable-5-1",
+      ]),
+    };
+    const send = (draft: typeof current) =>
+      draftModels(entry, draft, [], () => "anthropic.messages");
+    expect(send(filled)).toEqual({
+      model: "claude-sonnet-5",
+      sonnetModel: "claude-sonnet-5",
+      opusModel: "claude-opus-4-6",
+      fableModel: "claude-fable-5-1",
+      subagentModel: "my-alias[1m]",
+      claude1m: true,
+    });
+    expect(send({ ...current, ...claudeWindowEdit(current, false) })).toEqual({
+      model: "claude-opus-4-6",
+      opusModel: "claude-opus-4-6",
+      subagentModel: "my-alias",
+    });
+  });
+});
+
+it("offers Desktop streaming Claude routes without unrelated IDs or CLI context variants", () => {
+  const entry = {
+    id: "claude_desktop",
+    list: true,
+    protocols: ["anthropic.messages"],
+  };
+  const catalog = {
+    services: [
+      service({
+        models: [
+          "gpt-5.6",
+          "claude-opus-4-6[1m]",
+          "region/claude-haiku-4-5",
+          "claude-fable-5-2",
+        ],
+        capabilities: [
+          { protocol: "anthropic.messages", mode: "native", streaming: true },
+        ],
+      }),
+      service({
+        id: "nonstreaming",
+        models: ["claude-opus-5"],
+        capabilities: [
+          { protocol: "anthropic.messages", mode: "native", streaming: false },
+        ],
+      }),
+    ],
+    redirects: [{ from: "claude-sonnet-5", to: "gpt-5.6", enabled: true }],
+  };
+  const ids = clientCandidates(catalog, entry, engine);
+  expect(ids).toEqual([
+    "region/claude-haiku-4-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5",
+  ]);
+  const empty = { client: entry.id, models: {} };
+  const draft = initialDraft(empty, ids);
+  expect(draft.model).toBe("claude-sonnet-5");
+  const selected = listSelection(draft, empty, ids, true);
+  expect(
+    draftModels(entry, draft, selected, () => "anthropic.messages").models,
+  ).toEqual(["claude-sonnet-5", "region/claude-haiku-4-5", "claude-fable-5-2"]);
+  expect(draftProblem(entry.id, initialDraft(empty, []))).toBeNull();
+
+  const discovery = status({
+    client: entry.id,
+    state: "configured",
+    token_id: "token_01",
+    models: {},
+  });
+  const reopened = initialDraft(discovery, ids);
+  expect(reopened.model).toBe("");
+  expect(listSelection(reopened, discovery, ids, true)).toEqual([]);
 });
 
 describe("default model", () => {
@@ -391,6 +495,18 @@ describe("model candidates", () => {
 });
 
 describe("drafts and default checks", () => {
+  it("reserves a place for the default on other list clients and keeps explicit choices intact", () => {
+    const choices = Array.from({ length: 500 }, (_, i) => `chat-${i}`);
+    const client = status({ client: "opencode" });
+    const draft = initialDraft(client, ["separate"]);
+    const selected = listSelection(draft, client, choices, true);
+    expect(selected).toEqual(["separate", ...choices.slice(0, 499)]);
+    expect(draftProblem(client.client, draft, selected)).toBeNull();
+    expect(draftProblem(client.client, draft, choices)).toBe("list");
+    expect(
+      listSelection({ ...draft, models: choices }, client, choices, true),
+    ).toEqual(choices);
+  });
   it("reserves a place for Pi's default in an automatic list and validates explicit picks", () => {
     const choices = Array.from({ length: 500 }, (_, i) => `chat-${i}`);
     const pi = status({ client: "pi" });
@@ -529,6 +645,79 @@ describe("protocols per model", () => {
   const catalog = { services: [both, chat, converted], redirects: [] };
   const all = ["anthropic.messages", "openai.responses", "openai.chat"];
 
+  it("uses the Droid catalog and saved overrides for native streaming suggestions", () => {
+    const droid = service({
+      kind: "droid_subscription",
+      subscription: { provider: "factory_droid", status: "connected" },
+      models: ["deepseek-v4.1-flash-1214", "muse-spark-1.3", "ergo-1.0"],
+      model_protocols: [{ model: "ergo-1.0", protocol: "anthropic.messages" }],
+      capabilities: all.map((protocol) => ({
+        protocol,
+        mode: "native",
+        streaming: true,
+      })),
+    });
+    const routes = { services: [droid], redirects: [] };
+    expect(
+      droid.models.map((id) => modelProtocol(routes, id, all, null, true)),
+    ).toEqual(["openai.chat", "openai.responses", "anthropic.messages"]);
+  });
+
+  it("ranks non-streaming WorkBuddy protocols using the routed Droid model and saved override", () => {
+    const protocols = ["openai.chat", "openai.responses"];
+    const droid = service({
+      kind: "droid_subscription",
+      subscription: { provider: "factory_droid", status: "connected" },
+      models: [
+        "deepseek-v4.1-flash-1214",
+        "muse-spark-1.3",
+        "ergo-1.0",
+        "grok-4.7",
+      ],
+      capabilities: all.map((protocol) => ({
+        protocol,
+        mode: "native",
+        streaming: true,
+      })),
+    });
+    const routes = {
+      services: [droid],
+      redirects: [
+        { from: "gpt-alias", to: "deepseek-v4.1-flash-1214", enabled: true },
+      ],
+    };
+    const streaming = clientNeedsStreaming("workbuddy");
+    expect(streaming).toBe(false);
+    const suggest = (id: string) =>
+      modelProtocol(routes, id, protocols, null, streaming);
+    expect(droid.models.map(suggest)).toEqual([
+      "openai.chat",
+      "openai.responses",
+      "openai.responses",
+      "openai.responses",
+    ]);
+    expect(suggest("gpt-alias")).toBe("openai.chat");
+    droid.model_protocols = [
+      { model: "deepseek-v4.1-flash-1214", protocol: "openai.responses" },
+    ];
+    expect(suggest("deepseek-v4.1-flash-1214")).toBe("openai.responses");
+    expect(suggest("gpt-alias")).toBe("openai.responses");
+    const other = service({
+      ...droid,
+      kind: "newapi",
+      subscription: undefined,
+    });
+    expect(
+      modelProtocol(
+        { services: [other], redirects: [] },
+        "deepseek-v4.1-flash-1214",
+        protocols,
+        null,
+        false,
+      ),
+    ).toBe("openai.chat");
+  });
+
   it("writes a model with its family's protocol when the gateway serves it natively", () => {
     expect(modelProtocol(catalog, "claude-sonnet-5", all, engine)).toBe(
       "anthropic.messages",
@@ -546,6 +735,86 @@ describe("protocols per model", () => {
         engine,
       ),
     ).toBe("openai.chat");
+  });
+
+  it("uses the routed model and its upstream format for Pi on a multi-protocol gateway", () => {
+    const protocols = [...all, "google.generate_content"];
+    const gateway = service({
+      kind: "newapi",
+      models: ["gemini-4-argon", "gpt-custom", "vendor/gemini-4-argon"],
+      capabilities: protocols.map((protocol) => ({
+        protocol,
+        mode: "native",
+        streaming: true,
+      })),
+      model_redirects: [
+        { from: "local-name", to: "gemini-4-argon", enabled: true },
+      ],
+      model_protocols: [{ model: "gpt-custom", protocol: "openai.chat" }],
+    });
+    const routes = {
+      services: [gateway],
+      redirects: [{ from: "claude-alias", to: "local-name", enabled: true }],
+    };
+    const suggest = (model: string) =>
+      modelProtocol(routes, model, protocols, engine, true);
+    expect(suggest("claude-alias")).toBe("google.generate_content");
+    expect(suggest("gpt-custom")).toBe("openai.chat");
+    expect(suggest("vendor/gemini-4-argon")).toBe("openai.chat");
+  });
+
+  it("prefers a native streaming entry for Pi over a conversion or a name match", () => {
+    const protocols = [...all, "google.generate_content"];
+    const provider = service({
+      kind: "gemini",
+      models: ["custom"],
+      capabilities: [
+        { protocol: "openai.chat", mode: "native", streaming: true },
+        {
+          protocol: "google.generate_content",
+          mode: "native",
+          streaming: true,
+        },
+      ],
+    });
+    const withGoogle = {
+      ...engine,
+      edges: [
+        ...engine.edges,
+        { ...engine.edges[0], from: "google.generate_content" },
+      ],
+    };
+    const suggest = (item: Service) =>
+      modelProtocol(
+        { services: [item], redirects: [] },
+        item.models[0],
+        protocols,
+        withGoogle,
+        true,
+      );
+    expect(suggest(provider)).toBe("google.generate_content");
+    expect(
+      suggest({
+        ...provider,
+        kind: "copilot_subscription",
+        models: ["gemini-4-argon"],
+      }),
+    ).toBe("openai.chat");
+    for (const capability of [
+      { streaming: false },
+      { streaming: true, convert_to: "openai.chat" },
+    ]) {
+      expect(
+        suggest({
+          ...provider,
+          models: ["gemini-4-argon"],
+          capabilities: [
+            provider.capabilities[0],
+            { ...provider.capabilities[1], ...capability },
+          ],
+        }),
+      ).toBe("openai.chat");
+    }
   });
 
   it("prefers a native entry over one that converts or one to enable", () => {

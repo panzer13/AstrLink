@@ -31,12 +31,6 @@ func (s *Surface) mount(cx *core.Scope) core.Node {
 		}
 	}
 	cx.ProvideAccess(pageAccess{origin})
-	if s.options.NoActivate && a.scope.Env().OS() == core.OSLinux {
-		onWebCreated(s.view, cx, func() {
-			s.webCreated = true
-			s.signalReady()
-		})
-	}
 	// NSGo can restrict network navigation by hostname only. Keep the exact
 	// scheme and port check on both sides of the preload/IPC boundary.
 	quoted, _ := json.Marshal(origin)
@@ -59,15 +53,13 @@ func (s *Surface) mount(cx *core.Scope) core.Node {
 		},
 		OnError: s.webError,
 	}
-	if !s.options.Transparent {
-		// Paint the theme-matched page backdrop on opaque windows so Windows
-		// DXGI_SCALING_NONE swap-chain edges and WebView2/WebKit defaults match
-		// light and dark themes during resize and initial load (#176).
-		view.StyleFunc = func() core.Style {
-			return core.Style{
-				FlexGrow:   1,
-				Background: webViewBackground(cx.Dark()),
-			}
+	// Paint the theme-matched page backdrop on opaque windows so Windows
+	// DXGI_SCALING_NONE swap-chain edges and WebView2/WebKit defaults match
+	// light and dark themes during resize and initial load (#176).
+	view.StyleFunc = func() core.Style {
+		return core.Style{
+			FlexGrow:   1,
+			Background: webViewBackground(cx.Dark()),
 		}
 	}
 	return view
@@ -102,15 +94,15 @@ func (e *endpoint) OnReady(document string) {
 		}
 		e.ready = true
 		s.signalReady()
-		_ = s.app.router.Emit(e.caller, bridge.EventWindowFocus, s.focused())
+		_ = s.app.router.Emit(e.caller, bridge.EventWindowFocus, s.window.Focused())
 		_ = s.app.router.Emit(e.caller, bridge.EventWindowResized, struct{}{})
 	})
 }
 
 func (s *Surface) isFatalWebViewInitError(err error) bool {
-	// Packaged backends wrap ErrUnsupported for a permanently unavailable
-	// runtime or controller, including a controller recreated after a crash.
-	if errors.Is(err, errors.ErrUnsupported) {
+	// NSGo reports a missing engine directly. Packaged backends also wrap
+	// ErrUnsupported for permanent failures creating or recreating a controller.
+	if errors.Is(err, core.ErrWebEngineMissing) || errors.Is(err, errors.ErrUnsupported) {
 		return true
 	}
 	// Stock NSGo's WebView2 startFailed supplies the underlying error
@@ -148,7 +140,7 @@ func (s *Surface) cancelDeadline() {
 }
 
 func (s *Surface) waitForReady() {
-	if s.stopDeadline != nil || s.options.NoActivate {
+	if s.stopDeadline != nil {
 		return
 	}
 	timeout := s.options.ReadyTimeout
@@ -209,19 +201,8 @@ func (s *Surface) failIfUnavailable() bool {
 	return true
 }
 
-func (s *Surface) closeFailedOverlay() bool {
-	if !s.fatalInit || !s.options.NoActivate {
-		return false
-	}
-	// Never present an always-on-top error placeholder. Detach while the
-	// panel still has a scope so it becomes click-through before OnClose.
-	s.detachForClose()
-	s.window.Close()
-	return true
-}
-
 func (s *Surface) signalReady() {
-	if s.IsDestroyed() || s.closeFailedOverlay() {
+	if s.IsDestroyed() {
 		return
 	}
 	if (s.foreground || s.window.Visible()) && s.failIfUnavailable() {
@@ -233,13 +214,7 @@ func (s *Surface) signalReady() {
 	// WebKitGTK defers first navigation until the widget is mapped.
 	// Hidden login launches never request presentation or arm a deadline.
 	mappedFirst := s.app.scope.Env().OS() == core.OSLinux
-	if mappedFirst && s.options.NoActivate && !s.webCreated {
-		// Without a native widget, mapping the panel could reveal
-		// WebKitGTK's error placeholder above every other window.
-		return
-	}
-	recoverVisible := s.loadFailed && !s.options.NoActivate
-	if !s.fatalInit && !mappedFirst && !recoverVisible && (s.page == nil || !s.page.ready) {
+	if !s.fatalInit && !mappedFirst && !s.loadFailed && (s.page == nil || !s.page.ready) {
 		s.waitForReady()
 		return
 	}
@@ -263,7 +238,7 @@ func (s *Surface) OnReadyToShow(fn func()) {
 		if !s.shown {
 			s.ready = fn
 			// A foreground launch can fail before the first Show or Focus.
-			s.foreground = fn != nil && !s.options.NoActivate
+			s.foreground = fn != nil
 			s.signalReady()
 		}
 	})

@@ -73,6 +73,8 @@ func TestNativePanelLifetime(t *testing.T) {
 		s.Focus()
 		return true
 	})
+	// Simulate the OS returning focus to the app after BlurWindow.
+	panel.FocusWindow()
 	drainWindowCallbacks(m, a)
 	if hidden.Load() != 2 || !worker(m, s.IsVisible) || content.Disposed() || len(m.Surfaces()) != 1 {
 		t.Fatalf("panel reuse failed, hidden = %d", hidden.Load())
@@ -395,9 +397,11 @@ func TestNativeWindowLifetime(t *testing.T) {
 	m.SetEnvironment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Lifecycle: core.LifecycleActive})
 	o := NativeWindowOptions{Title: "Review", Width: 440, Height: 620, MinWidth: 380, MinHeight: 460, Resizable: true, AlwaysOnTop: true}
 	var content *core.Scope
+	blurs := 0
 	s := worker(m, func() *Surface {
 		return NewNativeWindow("review", o, func(cx *core.Scope, _ func(func())) core.Node {
 			content = cx
+			OnWindowBlur(cx, func() { blurs++ })
 			return core.View{TestID: "review.root", Style: core.Style{FlexGrow: 1}}
 		})
 	})
@@ -415,27 +419,33 @@ func TestNativeWindowLifetime(t *testing.T) {
 		t.Fatal("native window created or reloaded a WebView")
 	}
 	if worker(m, CanShowInactive) {
+		// The review appears while a different application has the keyboard.
+		window.BlurWindow()
 		worker(m, func() bool { s.ShowInactive(); return true })
 		if !worker(m, s.IsVisible) || slices.ContainsFunc(window.Window(), func(r nsgotest.WindowRequest) bool {
 			return r.Action == nsgotest.WindowOrderFront
 		}) {
 			t.Fatal("inactive show must map without ordering front")
 		}
-		// Only the patched engine reports per-window focus.
-		if _, ok := any(s.window).(focusWindow); ok && worker(m, s.IsFocused) {
+		if worker(m, s.IsFocused) {
 			t.Fatal("inactive show took focus")
 		}
 		worker(m, func() bool { s.Hide(); return true })
 	}
 	worker(m, func() bool { s.Focus(); return true })
+	window.FocusWindow()
+	if blurs != 0 {
+		t.Fatal("initially hidden or inactive window reported a blur")
+	}
 	if !worker(m, s.IsVisible) || !worker(m, s.IsFocused) || !slices.ContainsFunc(window.Window(), func(r nsgotest.WindowRequest) bool {
 		return r.Action == nsgotest.WindowOrderFront
 	}) {
 		t.Fatal("explicit focus did not activate a hidden window")
 	}
 	window.BlurWindow()
-	if !worker(m, s.IsVisible) {
-		t.Fatal("ordinary window hid on blur")
+	window.BlurWindow()
+	if blurs != 1 || !worker(m, s.IsVisible) {
+		t.Fatalf("expected one blur without hiding the window, got %d", blurs)
 	}
 	worker(m, func() bool {
 		s.Hide()
@@ -498,7 +508,7 @@ func TestNativeWindowLabels(t *testing.T) {
 	}
 	web, _ := testWindow(t, m, "main")
 	if !worker(m, func() bool {
-		return NewNativeWindow("main", o, mount) == nil && NewWindow("main", WindowOptions{Panel: true}) == nil && Lookup("main") == web
+		return NewNativeWindow("main", o, mount) == nil && NewNativePanel("main", NativePanelOptions{}, mount) == nil && Lookup("main") == web
 	}) || len(m.Surfaces()) != 3 {
 		t.Fatal("kind mismatch reused a WebView label")
 	}
@@ -543,7 +553,7 @@ func TestNativeOverlayLifetime(t *testing.T) {
 		worker(m, s.Bounds) != o.Bounds {
 		t.Fatalf("wrong overlay opening options: %+v", cfg)
 	}
-	if s.view != nil || s.page != nil || s.webCreated || s.epoch != 0 || len(panel.QueryMounted("id:desktop-page")) != 0 {
+	if s.view != nil || s.page != nil || s.epoch != 0 || len(panel.QueryMounted("id:desktop-page")) != 0 {
 		t.Fatal("overlay created a WebView or bridge endpoint")
 	}
 	var ready atomic.Int32
@@ -631,7 +641,7 @@ func TestNativeOverlayLabels(t *testing.T) {
 		s := NewNativeOverlay("pet", o, mount)
 		return s != nil && NewNativeOverlay("pet", o, mount) == s &&
 			NewNativePanel("pet", p, mount) == nil && NewNativeWindow("pet", NativeWindowOptions{}, mount) == nil &&
-			NewWindow("pet", WindowOptions{Panel: true, NoActivate: true}) == nil &&
+			NewWindow("pet", WindowOptions{}) == nil &&
 			NewNativePanel("tray", p, mount) != nil && NewNativeOverlay("tray", o, mount) == nil
 	}) || len(m.Surfaces()) != 2 {
 		t.Fatal("overlay label collision returned the wrong surface")
@@ -649,7 +659,7 @@ func TestNativeOverlayLosesTransparency(t *testing.T) {
 	// SetWindowEnvironment targets titled windows only. Use one to inject
 	// compositor loss into the same mounted overlay observer as a panel.
 	s := worker(m, func() *Surface {
-		return newSurface("overlay", WindowOptions{Panel: true, NoActivate: true, Transparent: true}, &nativeSurface{
+		return newSurface("overlay", surfaceOptions{Panel: true, NoActivate: true, Transparent: true}, &nativeSurface{
 			open: func(cx *core.Scope, _ *Surface) *desktop.Window {
 				return desktop.OpenWindow(cx, desktop.WindowOptions{
 					Title: "Overlay", Width: 800, Height: 600, Hidden: true, Transparent: true,

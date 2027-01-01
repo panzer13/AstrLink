@@ -55,6 +55,11 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -84,6 +89,7 @@ import {
   availableModels,
   configAttention,
   configModels,
+  gatewayModelId,
   writesConfig,
   type ClientCatalog,
   type ClientCatalogEntry,
@@ -100,9 +106,10 @@ import {
   type ModelListChange,
 } from "./client-config-model";
 import {
-  builtinClientProtocols,
   checkedByDefault,
+  clientCandidates,
   clientMatches,
+  clientNeedsStreaming,
   defaultModel,
   draftModels,
   draftProblem,
@@ -142,7 +149,7 @@ import {
   targetName,
 } from "./client-setup-clients";
 import { useCodexModelReasoning } from "./CodexModelMenu";
-import { ClientSettingsForm } from "./ClientSetupSettings";
+import { ClientAddressField, ClientSettingsForm } from "./ClientSetupSettings";
 import type { ConversionEngineCapability } from "./core-model";
 import type { ClientType } from "./request-record-model";
 import { i18n } from "./i18n";
@@ -161,10 +168,9 @@ interface Failure {
 }
 
 /** One place in a write: a client in a home and, if it has several, a target. */
-interface Planned {
+interface Planned
+  extends Pick<ClientConfigItem, "action" | "models" | "network_ip"> {
   status: ClientConfigStatus;
-  action: ClientConfigAction;
-  models?: ClientConfigModels;
 }
 
 /** How a place's write went, with what it was before. */
@@ -607,7 +613,12 @@ function DesktopClientSetupDialog({
   const [checks, setChecks] = useState<Record<string, boolean>>({});
   const [selection, setSelection] = useState<string | null>(null);
   // What the user changed, by place. A place left alone shows its config.
-  const [drafts, setDrafts] = useState<Record<string, ModelDraft>>({});
+  const [drafts, setDrafts] = useState<
+    Record<string, ModelDraft & { limitsEdited?: boolean }>
+  >({});
+  const [addressDrafts, setAddressDrafts] = useState<Record<string, string>>(
+    {},
+  );
   // The model each guide client's values are shown for.
   const [guideModels, setGuideModels] = useState<Record<string, string>>({});
   // The protocol each link client's import link carries.
@@ -623,7 +634,7 @@ function DesktopClientSetupDialog({
     unsupported: false,
   });
   const [tab, setTab] = useState<Tab>("settings");
-  const [previewClientsOpen, setPreviewClientsOpen] = useState(false);
+  const [clientsOpen, setClientsOpen] = useState(false);
   const [busy, setBusy] = useState<"write" | "remove" | null>(null);
   const [writing, setWriting] = useState<readonly string[]>([]);
   const [error, setError] = useState<Failure | null>(null);
@@ -656,7 +667,6 @@ function DesktopClientSetupDialog({
   const active = useRef(true);
   const pending = useRef(false);
   const officialAsked = useRef(new Set<string>());
-  const prefilled = useRef(new Map<string, string>());
   const catalogRequest = useRef<Promise<ClientCatalog> | null>(null);
 
   useEffect(() => {
@@ -751,12 +761,7 @@ function DesktopClientSetupDialog({
       Object.fromEntries(
         entries.map((entry) => [
           entry.id,
-          modelCandidates(
-            catalog,
-            entry.protocols,
-            conversionEngine,
-            entry.id === "pi",
-          ),
+          clientCandidates(catalog, entry, conversionEngine),
         ]),
       ) as Record<ClientConfigClient, string[]>,
     [catalog, conversionEngine, entries],
@@ -779,7 +784,13 @@ function DesktopClientSetupDialog({
   // the gateway serves the model with best (see `modelProtocol`).
   const protocolOf = (entry: ClientCatalogEntry, model: string) =>
     entry.protocols.length > 1
-      ? modelProtocol(catalog, model, entry.protocols, conversionEngine)
+      ? modelProtocol(
+          catalog,
+          model,
+          entry.protocols,
+          conversionEngine,
+          clientNeedsStreaming(entry.id),
+        )
       : (entry.protocols[0] ?? "openai.chat");
   const protocolOfClient = (client: ClientConfigClient, model: string) => {
     const entry = entryOf(client);
@@ -893,6 +904,7 @@ function DesktopClientSetupDialog({
     initialDraft(
       {
         client: status.client,
+        token_id: status.token_id,
         models: available
           ? Object.fromEntries(
               Object.entries(status.models).filter(
@@ -900,21 +912,59 @@ function DesktopClientSetupDialog({
                   typeof value !== "string" ||
                   key === "reasoningEffort" ||
                   key === "defaultProtocol" ||
-                  available.has(value),
+                  available.has(gatewayModelId(status.client, value)),
               ),
             )
           : status.models,
       },
-      status.client === "pi"
-        ? (piCandidates.get(
-            status.models.defaultProtocol ?? builtinClientProtocols.pi,
-          ) ?? [])
+      status.client === "pi" && status.models.defaultProtocol
+        ? (piCandidates.get(status.models.defaultProtocol) ?? [])
         : candidatesOf(status.client),
       catalog.services,
     );
-  const draftOf = (status: ClientConfigStatus) =>
-    drafts[placeKey(status)] ?? baseDraft(status);
+  // Derive the suggestion for display, preview and writing. Keep it out of
+  // edits so prefilling limits doesn't pin the protocol of the first model.
+  const draftOf = (status: ClientConfigStatus) => {
+    const edited = drafts[placeKey(status)];
+    const draft = edited ?? baseDraft(status);
+    if (status.client !== "pi") return draft;
+    const otherRoute =
+      !edited?.limitsEdited &&
+      ((status.token_id && status.token_id !== tokenId) ||
+        (status.models.model && status.models.model !== draft.model));
+    return {
+      ...draft,
+      defaultProtocol:
+        draft.defaultProtocol || protocolOfClient("pi", draft.model),
+      ...(otherRoute ? { contextWindow: "", maxTokens: "" } : {}),
+    };
+  };
+  const routeKey = (model: string, protocol: string, streaming: boolean) =>
+    JSON.stringify([tokenId, model, protocol, streaming]);
+  // Suggestions are display-only until the user edits a limit. Preview and
+  // apply resolve the current route again, including newly enabled routes.
+  const displayedDraft = (status: ClientConfigStatus) => {
+    const draft = draftOf(status);
+    if (
+      status.client !== "pi" ||
+      draft.contextWindow ||
+      draft.maxTokens ||
+      drafts[placeKey(status)]?.limitsEdited
+    )
+      return draft;
+    const model = draft.model.trim();
+    const details =
+      official[routeKey(model, piModelProtocol(draft, model), true)];
+    if (!details) return draft;
+    return {
+      ...draft,
+      contextWindow:
+        details.contextTokens > 0 ? String(details.contextTokens) : "",
+      maxTokens: details.outputTokens > 0 ? String(details.outputTokens) : "",
+    };
+  };
   const listOf = (status: ClientConfigStatus) => {
+    if (!entryOf(status.client)?.list) return [];
     const draft = draftOf(status);
     if (
       status.client === "pi" &&
@@ -950,9 +1000,9 @@ function DesktopClientSetupDialog({
     places: readonly ClientConfigStatus[],
     lead: ClientConfigStatus,
     patch: Partial<ModelDraft>,
-    quiet = false,
   ) => {
-    const base = draftOf(lead);
+    const base = baseDraft(lead);
+    const displayed = displayedDraft(lead);
     const list = entryOf(lead.client)?.list ? listOf(lead) : null;
     setDrafts((current) => {
       const fields = current[placeKey(lead)] ?? base;
@@ -969,10 +1019,21 @@ function DesktopClientSetupDialog({
         (replaceSuggestion
           ? defaultModel(choices, catalog.services)
           : fields.model);
-      // Limits describe a model; another model starts from its own.
-      const limits =
-        lead.client === "pi" && model !== fields.model
-          ? { contextWindow: "", maxTokens: "" }
+      const editingLimits =
+        patch.contextWindow !== undefined || patch.maxTokens !== undefined;
+      const changedRoute =
+        lead.client === "pi" &&
+        (model !== fields.model ||
+          piModelProtocol({ ...displayed, ...patch }, model) !==
+            piModelProtocol(displayed, displayed.model));
+      const limits = changedRoute
+        ? { contextWindow: "", maxTokens: "", limitsEdited: false }
+        : editingLimits
+          ? {
+              contextWindow: displayed.contextWindow,
+              maxTokens: displayed.maxTokens,
+              limitsEdited: true,
+            }
           : {};
       const next = {
         ...fields,
@@ -992,7 +1053,7 @@ function DesktopClientSetupDialog({
         ...Object.fromEntries(places.map((place) => [placeKey(place), next])),
       };
     });
-    if (!quiet) setOutcomes(null);
+    setOutcomes(null);
   };
   const modelsFor = (status: ClientConfigStatus): ClientConfigModels => {
     const entry = entryOf(status.client);
@@ -1003,13 +1064,28 @@ function DesktopClientSetupDialog({
       : {};
   };
 
+  const addresses = new Map(
+    overview?.network_addresses?.map((a) => [a.ip, a.interface]),
+  );
+  const ipOf = (status: ClientConfigStatus) =>
+    addressDrafts[placeKey(status)] ?? status.network_ip ?? "";
+  const missingAddress = (status: ClientConfigStatus) =>
+    ipOf(status) !== "" && !addresses.has(ipOf(status));
+  const writeSettings = (status: ClientConfigStatus) => {
+    const ip = ipOf(status);
+    return { models: modelsFor(status), ...(ip && { network_ip: ip }) };
+  };
   const isChecked = (status: ClientConfigStatus) =>
     placeWritable(status) &&
     (checks[placeKey(status)] ??
-      checkedByDefault(status, tokenId, needsAttention(status)));
-  // Unchecking a config this token wrote removes it in the same write.
+      (!missingAddress(status) &&
+        checkedByDefault(status, tokenId, needsAttention(status))));
+  // An unavailable address starts unchecked. Leave its file alone when
+  // deselecting it again, including after Select All. Remove stays available.
   const isRemoval = (status: ClientConfigStatus) =>
-    checks[placeKey(status)] === false && ownedConfig(status, tokenId);
+    checks[placeKey(status)] === false &&
+    ownedConfig(status, tokenId) &&
+    !status.notes.includes("network_unavailable");
   const setChecked = (
     places: readonly ClientConfigStatus[],
     value: boolean,
@@ -1041,13 +1117,14 @@ function DesktopClientSetupDialog({
   const removals = railPlaces.filter(isRemoval);
   const blocked = writes.filter(
     (status) =>
+      missingAddress(status) ||
       draftProblem(status.client, draftOf(status), listOf(status)) !== null ||
       unavailableEntry(status),
   );
   const plan = (places: ClientConfigStatus[]): Planned[] =>
     places.flatMap((status): Planned[] =>
       isChecked(status)
-        ? [{ status, action: "write", models: modelsFor(status) }]
+        ? [{ status, action: "write", ...writeSettings(status) }]
         : isRemoval(status)
           ? [{ status, action: "remove" }]
           : [],
@@ -1119,9 +1196,20 @@ function DesktopClientSetupDialog({
     (selection === null ? null : resolve(selection)) ?? defaultSelection();
   const selectedKey = selected?.key ?? "";
   const selectedHome = selected?.kind === "home" ? selected : null;
-  // When the rail stacks above a diff, let the preview use its height.
-  const reviewing = tab === "changes" && selectedHome !== null;
-  const foldClients = reviewing && !previewClientsOpen;
+  const hasAddressChoices =
+    selectedHome !== null &&
+    (addresses.size > 0 ||
+      selectedHome.places.some((s) => s.network_ip || ipOf(s)));
+  // In a stacked layout keep the list available for initial selection,
+  // then give model lists and Claude Code's tier editors the full pane.
+  const canFoldClients =
+    selectedHome !== null &&
+    (tab === "changes" ||
+      ((selectedHome.entry.id === "claude" || selectedHome.entry.list) &&
+        selectedHome.places.some(isChecked)) ||
+      (hasAddressChoices &&
+        selectedHome.places.some((s) => isChecked(s) || ipOf(s))));
+  const foldClients = canFoldClients && !clientsOpen;
   const reasoning = useCodexModelReasoning(
     tokenId,
     inferenceURL,
@@ -1142,72 +1230,39 @@ function DesktopClientSetupDialog({
       defaultModel(candidatesOf(guideEntry.id), catalog.services))
     : "";
 
-  // Official details: Pi's limits and the context of a guide's model. Each model is
-  // looked up once.
-  const officialWanted = [
-    ...shown
-      .filter((status) => status.client === "pi")
-      .map((status) => draftOf(status).model.trim()),
-    guideModel.trim(),
-  ]
-    .filter(Boolean)
-    .join("\n");
+  // Scope both fulfilled and pending requests by route. A late reply from
+  // the previous token or protocol cannot populate the current form.
   useEffect(() => {
-    for (const model of officialWanted.split("\n").filter(Boolean)) {
-      if (officialAsked.current.has(model)) continue;
-      officialAsked.current.add(model);
-      void Promise.resolve()
-        .then(() => getOfficialModelLimits(model))
-        .then(
-          (details) =>
-            active.current &&
-            setOfficial((current) => ({ ...current, [model]: details })),
-          () =>
-            active.current &&
-            setOfficial((current) => ({ ...current, [model]: null })),
-        );
-    }
-  }, [officialWanted]);
-  // Pi's limits start from the official model's; the user can change them
-  // or clear them for Pi's defaults.
-  useEffect(() => {
-    for (const status of shown.filter((item) => item.client === "pi")) {
+    const request = (model: string, protocol: string, streaming: boolean) => {
+      if (!tokenId || !model || !protocol) return;
+      const key = routeKey(model, protocol, streaming);
+      if (officialAsked.current.has(key)) return;
+      officialAsked.current.add(key);
+      void getOfficialModelLimits(model, { tokenId, protocol, streaming })
+        .catch(() => null)
+        .then((details) => {
+          if (active.current)
+            setOfficial((current) => ({ ...current, [key]: details }));
+        });
+    };
+    for (const status of shown) {
+      if (status.client !== "pi") continue;
       const draft = draftOf(status);
-      const model = draft.model.trim();
-      const details = official[model];
-      const key = placeKey(status);
-      if (prefilled.current.get(key) !== model) prefilled.current.delete(key);
-      if (
-        !model ||
-        draft.contextWindow ||
-        draft.maxTokens ||
-        details === undefined ||
-        prefilled.current.has(key)
-      ) {
-        continue;
-      }
-      prefilled.current.set(key, model);
-      const tokens = (count: number) => (count > 0 ? String(count) : "");
-      if (!details || (!details.contextTokens && !details.outputTokens)) {
-        continue;
-      }
-      editDraft(
-        [status],
-        status,
-        {
-          contextWindow: tokens(details.contextTokens),
-          maxTokens: tokens(details.outputTokens),
-        },
-        true,
+      request(draft.model.trim(), piModelProtocol(draft, draft.model), true);
+    }
+    if (guideEntry && guideModel.trim()) {
+      request(
+        guideModel.trim(),
+        protocolOf(guideEntry, guideModel.trim()),
+        clientNeedsStreaming(guideEntry.id),
       );
     }
-    // Runs as details arrive and as Pi's drafts change.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [official, drafts, overview, catalog]);
+  });
 
   // The system proxy applies to this computer's Codex, not to one in WSL.
   const checksProxy =
     selectedHome?.entry.id === "codex" &&
+    !ipOf(selectedHome.lead) &&
     selectedHome.wsl === null &&
     inferenceURL !== "";
   useEffect(() => {
@@ -1243,7 +1298,7 @@ function DesktopClientSetupDialog({
     target: status.target,
     inferenceUrl: inferenceURL,
     ...(isChecked(status)
-      ? { action: "write" as const, models: modelsFor(status) }
+      ? { action: "write" as const, ...writeSettings(status) }
       : { action: "remove" as const, models: {} }),
   }));
   const previewKey =
@@ -1293,27 +1348,27 @@ function DesktopClientSetupDialog({
   // survive; each provider gets one patch for every entry it needs.
   const enableEntries = async (items: Planned[]): Promise<boolean> => {
     // Recheck each model against the fresh provider, including its aliases.
-    // Pi also needs the selected entry to stream.
+    // Clients that stream every turn also need a streaming entry.
     const needed = new Map<
       string,
       { service: Service; entries: Map<string, Map<string, boolean>> }
     >();
     for (const item of items) {
       const models = item.models ?? {};
-      for (const model of configModels(models)) {
+      for (const model of configModels(item.status.client, models)) {
         const protocol =
           (models.modelProtocols && Object.hasOwn(models.modelProtocols, model)
             ? models.modelProtocols[model]
             : undefined) ??
           models.defaultProtocol ??
           protocolOfClient(item.status.client, model);
-        const pi = item.status.client === "pi";
+        const needsStreaming = clientNeedsStreaming(item.status.client);
         const entry = requiredEntry(
           catalog,
           model,
           protocol,
           conversionEngine,
-          pi,
+          needsStreaming,
         );
         if (!entry) continue;
         const current = needed.get(entry.service.id) ?? {
@@ -1324,7 +1379,7 @@ function DesktopClientSetupDialog({
           current.entries.get(protocol) ?? new Map<string, boolean>();
         modelRequirements.set(
           model,
-          pi || modelRequirements.get(model) === true,
+          needsStreaming || modelRequirements.get(model) === true,
         );
         current.entries.set(protocol, modelRequirements);
         needed.set(entry.service.id, current);
@@ -1423,18 +1478,12 @@ function DesktopClientSetupDialog({
       // gateway cannot serve it.
       const writes = items.filter((item) => item.action === "write");
       if (!(await enableEntries(writes))) return;
-      const request: ClientConfigItem[] = items.map(
-        ({ status, action, models }) => {
-          const place = {
-            client: status.client,
-            wsl: status.wsl,
-            target: status.target,
-          };
-          return action === "write"
-            ? { ...place, action, models }
-            : { ...place, action };
-        },
-      );
+      const request: ClientConfigItem[] = items.map(({ status, ...edit }) => ({
+        client: status.client,
+        wsl: status.wsl,
+        target: status.target,
+        ...edit,
+      }));
       const outcome = await applyClientConfigs({
         tokenId,
         inferenceUrl: inferenceURL,
@@ -1464,6 +1513,7 @@ function DesktopClientSetupDialog({
     } catch (cause) {
       if (active.current)
         setError(failure(t("clientSetup.writeFailed"), cause));
+      if (items.some((item) => item.network_ip)) await refresh();
     } finally {
       if (active.current) setWriting([]);
       finish();
@@ -1483,6 +1533,11 @@ function DesktopClientSetupDialog({
         }),
       );
       setDrafts((current) => {
+        const next = { ...current };
+        for (const place of places) delete next[placeKey(place)];
+        return next;
+      });
+      setAddressDrafts((current) => {
         const next = { ...current };
         for (const place of places) delete next[placeKey(place)];
         return next;
@@ -1509,7 +1564,16 @@ function DesktopClientSetupDialog({
     // Radix reports a blank while its options settle.
     if (!next || next === tokenId || pending.current) return;
     setTokenChoice(next);
+    setDrafts((current) =>
+      Object.fromEntries(
+        Object.entries(current).map(([key, draft]) => [
+          key,
+          { ...draft, contextWindow: "", maxTokens: "", limitsEdited: false },
+        ]),
+      ),
+    );
     setChecks({});
+    setAddressDrafts({});
     setOutcomes(null);
     setError(null);
     setFrozen(null);
@@ -1545,7 +1609,11 @@ function DesktopClientSetupDialog({
           );
     }
     if (result.action === "remove") return t("clientSetup.result.removed");
-    if (before.token_id === tokenId && before.state === "outdated") {
+    if (
+      before.token_id === tokenId &&
+      before.state === "outdated" &&
+      !before.notes.includes("network_unavailable")
+    ) {
       return t("clientSetup.result.portUpdated");
     }
     if (ownedConfig(before, tokenId)) return t("clientSetup.result.updated");
@@ -1685,7 +1753,10 @@ function DesktopClientSetupDialog({
     ) : null;
   };
 
-  const select = (key: string) => setSelection(key);
+  const select = (key: string) => {
+    setSelection(key);
+    setClientsOpen(false);
+  };
 
   // 全选 covers the installed clients a write can go to, as the search
   // shows them.
@@ -2059,7 +2130,7 @@ function DesktopClientSetupDialog({
         );
       }
     }
-    if (status.wsl !== null && !overview?.wsl_localhost) {
+    if (status.wsl !== null && !overview?.wsl_localhost && !ipOf(status)) {
       items.push(
         <FormMessage key="wsl" tone="warning">
           {t("clientSetup.wslNetwork", {
@@ -2211,10 +2282,18 @@ function DesktopClientSetupDialog({
 
   const settingsBody = (home: Extract<Selected, { kind: "home" }>) => {
     const { lead, places, entry } = home;
-    const draft = draftOf(lead);
+    const draft = displayedDraft(lead);
     const note = optional(`clientSetup.note.${entry.id}`);
     const installed = places.some(
       (status) => status.detected || status.state !== "not_configured",
+    );
+    const writable = places.filter(placeWritable);
+    const addressPlaces = writable.filter(
+      (status) =>
+        status.client !== "claude_desktop" &&
+        inferenceURL &&
+        (addresses.size || status.network_ip || ipOf(status)) &&
+        (writable.length === 1 || isChecked(status) || ipOf(status)),
     );
     return (
       <>
@@ -2224,6 +2303,40 @@ function DesktopClientSetupDialog({
         ) : (
           <>
             {notes(lead)}
+            {addressPlaces.length > 0 ? (
+              <div className="grid min-w-0 gap-2">
+                {addressPlaces.map((status) => (
+                  <ClientAddressField
+                    key={placeKey(status)}
+                    inferenceURL={inferenceURL}
+                    addresses={addresses}
+                    ip={ipOf(status)}
+                    target={
+                      status.target
+                        ? targetName(status.client, status.target)
+                        : undefined
+                    }
+                    disabled={working}
+                    onChange={(ip) => {
+                      setAddressDrafts((current) => ({
+                        ...current,
+                        [placeKey(status)]: ip,
+                      }));
+                      setChecked([status], true);
+                    }}
+                  />
+                ))}
+                {addressPlaces.some(missingAddress) ? (
+                  <FormMessage tone="warning">
+                    {t("clientSetup.addressMissing")}
+                  </FormMessage>
+                ) : addressPlaces.some(ipOf) ? (
+                  <FormMessage tone="warning">
+                    {t("clientSetup.addressNotice")}
+                  </FormMessage>
+                ) : null}
+              </div>
+            ) : null}
             {lead.state !== "invalid" ? (
               <ClientSettingsForm
                 candidates={candidatesOf(entry.id)}
@@ -2337,7 +2450,11 @@ function DesktopClientSetupDialog({
     if (previewPlaces.length === 0) {
       return (
         <p className="text-xs text-muted-foreground">
-          {t("clientSetup.changesNeedModel")}
+          {t(
+            places.some(missingAddress)
+              ? "clientSetup.addressMissing"
+              : "clientSetup.changesNeedModel",
+          )}
         </p>
       );
     }
@@ -2385,13 +2502,13 @@ function DesktopClientSetupDialog({
     end: ReactNode,
   ) => (
     <div className="flex min-w-0 flex-wrap items-center gap-2.5 px-5 pt-3 pb-2.5">
-      {reviewing ? (
+      {canFoldClients ? (
         <Button
           aria-controls="client-setup-clients"
-          aria-expanded={previewClientsOpen}
+          aria-expanded={clientsOpen}
           aria-label={t("clientSetup.client")}
           className="@[720px]:hidden aria-expanded:[&_svg]:rotate-90"
-          onClick={() => setPreviewClientsOpen((open) => !open)}
+          onClick={() => setClientsOpen((open) => !open)}
           size="icon-xs"
           type="button"
           variant="ghost"
@@ -2404,6 +2521,53 @@ function DesktopClientSetupDialog({
       {end}
     </div>
   );
+
+  const configPaths = (lead: ClientConfigStatus) => {
+    const many = lead.paths.length > 2;
+    const files = lead.paths.map((path, index) => (
+      <span key={path} className="inline-flex min-w-0 items-center gap-1">
+        <code
+          className={cn(
+            "min-w-0 font-mono text-foreground",
+            many ? "break-all" : "truncate",
+          )}
+        >
+          {homePath(path, lead.home)}
+        </code>
+        {lead.exists[index] === false ? (
+          <span className="shrink-0">{t("clientSetup.newFile")}</span>
+        ) : null}
+      </span>
+    ));
+    const icon = <FileText aria-hidden="true" className="size-3.5 shrink-0" />;
+    return (
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs text-muted-foreground">
+        {many ? (
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button size="xs" variant="ghost" type="button">
+                {icon}
+                {t("clientSetup.configFiles", { count: lead.paths.length })}
+                <ChevronDown aria-hidden="true" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              className="z-110 grid w-[min(30rem,calc(100vw-2rem))] gap-2 text-xs text-muted-foreground"
+            >
+              {files}
+            </PopoverContent>
+          </Popover>
+        ) : (
+          <>
+            {icon}
+            {files}
+          </>
+        )}
+        {helpFor(lead.client)}
+      </div>
+    );
+  };
 
   const homePane = (home: Extract<Selected, { kind: "home" }>) => {
     const { lead, places } = home;
@@ -2460,25 +2624,9 @@ function DesktopClientSetupDialog({
         )}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-0.5 pb-4">
           <div className="@container/pane grid content-start gap-3.5">
-            {tab === "settings" && places.length === 1 ? (
-              <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs text-muted-foreground">
-                <FileText aria-hidden="true" className="size-3.5 shrink-0" />
-                {lead.paths.map((path, index) => (
-                  <span
-                    key={path}
-                    className="inline-flex min-w-0 items-center gap-1"
-                  >
-                    <code className="min-w-0 truncate font-mono text-foreground">
-                      {homePath(path, lead.home)}
-                    </code>
-                    {lead.exists[index] === false ? (
-                      <span>{t("clientSetup.newFile")}</span>
-                    ) : null}
-                  </span>
-                ))}
-                {helpFor(lead.client)}
-              </div>
-            ) : null}
+            {tab === "settings" && places.length === 1
+              ? configPaths(lead)
+              : null}
             {error ? (
               <FormMessage tone="error">
                 {error.message}
@@ -2502,7 +2650,10 @@ function DesktopClientSetupDialog({
     const type =
       optional(`clientSetup.guide.${entry.id}.type.${protocolKey(protocol)}`) ||
       t(`clientSetup.guideType.${protocolKey(protocol)}`);
-    const context = model ? official[model]?.contextTokens : undefined;
+    const context = model
+      ? official[routeKey(model, protocol, clientNeedsStreaming(entry.id))]
+          ?.contextTokens
+      : undefined;
     return [
       {
         key: "type",
@@ -2767,7 +2918,12 @@ function DesktopClientSetupDialog({
   const removeHomes = homesIn(removals).length;
   const planSummary =
     blocked.length > 0
-      ? t("clientSetup.needsModel", { names: homeNames(blocked) })
+      ? t(
+          blocked.some(missingAddress)
+            ? "clientSetup.needsAddress"
+            : "clientSetup.needsModel",
+          { names: homeNames(blocked) },
+        )
       : writes.length > 0 && removals.length > 0
         ? t("clientSetup.willWriteAndRemove", {
             written: homeNames(writes),
@@ -2791,7 +2947,7 @@ function DesktopClientSetupDialog({
       const status =
         shown.find((item) => placeKey(item) === placeKey(before)) ?? before;
       return result.action === "write"
-        ? { status, action: "write", models: modelsFor(status) }
+        ? { status, action: "write", ...writeSettings(status) }
         : { status, action: "remove" };
     });
 
@@ -2918,12 +3074,14 @@ function DesktopClientSetupDialog({
                   })}
                 </p>
               ) : null}
-              <p className="border-t px-4 py-1 text-xs text-muted-foreground @[720px]:py-2.5">
-                {t("overview.apiAddress")}{" "}
-                <code className="font-mono break-all text-foreground">
-                  {inferenceURL}
-                </code>
-              </p>
+              {!hasAddressChoices ? (
+                <p className="border-t px-4 py-1 text-xs text-muted-foreground @[720px]:py-2.5">
+                  {t("overview.apiAddress")}{" "}
+                  <code className="font-mono break-all text-foreground">
+                    {inferenceURL}
+                  </code>
+                </p>
+              ) : null}
             </aside>
             {selected?.kind === "home" ? (
               homePane(selected)
@@ -3082,7 +3240,7 @@ function DesktopClientSetupDialog({
                       setConfirmation(null);
                       select(homeKey(item));
                       setTab("changes");
-                      setPreviewClientsOpen(false);
+                      setClientsOpen(false);
                       setPreviewRevision((count) => count + 1);
                     }}
                   />

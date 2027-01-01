@@ -1,7 +1,7 @@
 package ui
 
 import (
-	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,24 +24,28 @@ func windowModel(t *testing.T, env core.Environment) (*nsgotest.App, *App, func(
 	return windowModelWithRouter(t, env, bridge.NewRouter())
 }
 
-func windowModelWithRouter(t *testing.T, env core.Environment, router bridge.Router) (*nsgotest.App, *App, func(func())) {
+func windowModelWithRouter(t *testing.T, env core.Environment, router bridge.Router, options ...nsgotest.Option) (*nsgotest.App, *App, func(func())) {
 	t.Helper()
 	var native *shell.App
 	m := nsgotest.StartApp(t, func(cx *core.Scope) {
 		native = shell.New(cx, buildinfo.Current(), nil, router)
-	}, nsgotest.Environment(env))
+	}, append(options, nsgotest.Environment(env))...)
 	if err := native.RegisterWindowMethods(); err != nil {
 		t.Fatal(err)
 	}
 	native.Start(nil, nil)
-	t.Cleanup(native.Finish)
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		native.Finish()
+		workers.Wait()
+	})
 	a := &App{h: host.New(), setDockVisible: shell.SetDockVisible, notifyApproval: shell.Notify, badges: newApprovalBadges(shell.SetBadge)}
 	a.reclaim = NewReclaim(a.lookup)
 	a.tray = newTray(a)
 	run := func(fn func()) {
 		done := make(chan struct{})
-		go func() { defer close(done); fn() }()
-		m.WaitUntil(time.Second, func() bool {
+		workers.Go(func() { defer close(done); fn() })
+		m.WaitUntil(5*time.Second, func() bool {
 			select {
 			case <-done:
 				return true
@@ -81,12 +85,6 @@ func TestHTMLCloseToTrayKeepsUnsavedEditsThroughReclaim(t *testing.T) {
 }
 
 func TestInspectorFocusAllowsMainWindowNotifications(t *testing.T) {
-	if _, ok := any((*core.Window)(nil)).(interface{ Focused() bool }); !ok {
-		if os.Getenv("ASTRLINK_NSGO_PATCHED") == "1" {
-			t.Fatal("patched NSGo must provide per-window native focus")
-		}
-		t.Skip("requires per-window native focus")
-	}
 	m, a, run := windowModel(t, core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop})
 	a.h.OnMainWindowOpened(func(w *shell.Surface) { w.Show() })
 	p := acpPermission{turn: "t1", id: "ask", title: "Run tests"}

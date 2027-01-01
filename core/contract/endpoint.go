@@ -102,7 +102,8 @@ func (auth ServiceAuth) Validate() error {
 		if auth.HeaderName == "" || len(auth.HeaderName) > 128 || !headerNamePattern.MatchString(auth.HeaderName) {
 			return fmt.Errorf("custom_header auth requires a valid header_name")
 		}
-		if _, forbidden := forbiddenCustomAuthHeaders[http.CanonicalHeaderKey(auth.HeaderName)]; forbidden {
+		name := http.CanonicalHeaderKey(auth.HeaderName)
+		if _, forbidden := forbiddenCustomAuthHeaders[name]; forbidden || strings.HasPrefix(name, "X-Astrlink-") {
 			return fmt.Errorf("custom_header auth cannot use reserved header %q", auth.HeaderName)
 		}
 		return nil
@@ -166,7 +167,7 @@ func ValidateCredentialRef(value string) error {
 	}
 	switch parsed.Scheme {
 	case "local":
-		if parsed.Host == "builtin-tool" && BuiltinToolKind(strings.TrimPrefix(parsed.Path, "/")) {
+		if parsed.Host == "builtin-tool" && ValidBuiltinToolCredentialID(strings.TrimPrefix(parsed.Path, "/")) {
 			return nil
 		}
 		if parsed.Host == "plugin" && validPluginCredentialRef(value) {

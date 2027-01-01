@@ -12,16 +12,18 @@ import (
 	"github.com/QuantumNous/astrlink/desktop/internal/bridge"
 )
 
-// All windows open hidden. A panel is either an anchored popover or a
-// nonactivating overlay. WebView windows draw their own title bar.
 type WindowOptions struct {
 	Title, Preload                           string
 	X, Y, Width, Height, MinWidth, MinHeight int
 	Positioned, Main, AlwaysOnTop            bool
-	Panel, NoActivate, Transparent           bool
-	Tray                                     *Tray
-	Gap                                      int
 	ReadyTimeout                             time.Duration
+}
+
+type surfaceOptions struct {
+	WindowOptions
+	Panel, NoActivate, Transparent bool
+	Tray                           *Tray
+	Gap                            int
 }
 
 type windowState struct {
@@ -30,10 +32,10 @@ type windowState struct {
 }
 
 func NewWindow(label string, o WindowOptions) *Surface {
-	return newSurface(label, o, nil)
+	return newSurface(label, surfaceOptions{WindowOptions: o}, nil)
 }
 
-func newSurface(label string, o WindowOptions, native *nativeSurface) *Surface {
+func newSurface(label string, o surfaceOptions, native *nativeSurface) *Surface {
 	a := Current()
 	if a == nil {
 		return nil
@@ -42,7 +44,7 @@ func newSurface(label string, o WindowOptions, native *nativeSurface) *Surface {
 	err := a.Do(a.ctx, func() error {
 		if existing := a.windows[label]; existing != nil {
 			if existing.native == (native != nil) && existing.options.Panel == o.Panel &&
-				(existing.options.NoActivate == o.NoActivate || native == nil) {
+				existing.options.NoActivate == o.NoActivate {
 				s = existing
 			}
 			return nil
@@ -51,9 +53,6 @@ func newSurface(label string, o WindowOptions, native *nativeSurface) *Surface {
 			return errors.New("missing native surface mount")
 		}
 		a.nextID++
-		if native == nil && o.Tray != nil && o.Transparent {
-			o.Transparent = supportsTransparency() && desktop.Capabilities(a.scope).Transparent
-		}
 		s = &Surface{
 			ID: a.nextID, Label: label, app: a, options: o, native: native != nil,
 			frame: Rectangle{o.X, o.Y, o.Width, o.Height},
@@ -62,16 +61,6 @@ func newSurface(label string, o WindowOptions, native *nativeSurface) *Surface {
 		if native != nil {
 			s.fitContent = native.fitContent
 			s.window = native.open(a.scope, s)
-		} else if o.Panel {
-			opts := desktop.PanelOptions{
-				Width: frame.Width, Height: frame.Height, Frame: frame,
-				Transparent: o.Transparent, NoActivate: o.NoActivate,
-				NoAnimation: o.NoActivate, HideOnBlur: o.Tray != nil,
-			}
-			if o.NoActivate {
-				opts.PointerEvents = desktop.WindowPointerNone
-			}
-			s.window = desktop.OpenPanel(a.scope, opts, nil)
 		} else {
 			s.window = desktop.OpenWindow(a.scope, desktop.WindowOptions{
 				Title: o.Title, Width: frame.Width, Height: frame.Height, Frame: frame,
@@ -110,13 +99,9 @@ func newSurface(label string, o WindowOptions, native *nativeSurface) *Surface {
 					}
 				}
 			})
-			if w, ok := any(s.window).(focusWindow); ok {
-				s.state.focused = w.Focused()
-				w.OnFocus(s.listeners, s.setFocused)
-			}
 		})
 		s.window.Mount(func(cx *core.Scope) core.Node {
-			if !s.native && !o.Panel {
+			if !s.native {
 				desktop.SetWindowControls(cx, desktop.WindowControls{Hidden: runtime.GOOS != "darwin"})
 			}
 			if o.AlwaysOnTop {
@@ -145,9 +130,6 @@ func newSurface(label string, o WindowOptions, native *nativeSurface) *Surface {
 		})
 		if o.Main && a.badgeCount > 0 {
 			a.setBadge(s.window.Scope(), a.badgeCount)
-		}
-		if s.view != nil && o.Transparent {
-			transparent(s.view)
 		}
 		return nil
 	})
@@ -181,18 +163,18 @@ func (s *Surface) contentSize() core.Size {
 }
 
 func (s *Surface) observe(cx *core.Scope) {
-	if _, native := any(s.window).(focusWindow); !native {
-		s.setFocused(s.focused())
-	}
 	old := s.state
 	s.state = windowState{
-		focused:   old.focused,
+		focused:   s.window.Focused(),
 		maximized: desktop.Maximized(cx), fullscreen: desktop.FullScreen(cx),
 		minimized: desktop.Minimized(cx), visible: s.window.Visible(), size: cx.Env().Window(),
 	}
+	if old.focused != s.state.focused && s.page != nil && s.page.ready {
+		_ = s.app.router.Emit(s.page.caller, bridge.EventWindowFocus, s.state.focused)
+	}
 	previous := s.frame
 	frame := s.window.Frame()
-	if frame.Width > 0 && frame.Height > 0 {
+	if !s.pendingBounds && frame.Width > 0 && frame.Height > 0 {
 		s.frame.X, s.frame.Y = points(frame.X), points(frame.Y)
 		if !s.fitContent {
 			s.frame.Width, s.frame.Height = points(frame.Width), points(frame.Height)
@@ -217,16 +199,6 @@ func (s *Surface) observe(cx *core.Scope) {
 	}
 }
 
-func (s *Surface) setFocused(focused bool) {
-	if s.state.focused == focused {
-		return
-	}
-	s.state.focused = focused
-	if s.page != nil && s.page.ready {
-		_ = s.app.router.Emit(s.page.caller, bridge.EventWindowFocus, focused)
-	}
-}
-
 func (s *Surface) interceptClose() bool {
 	if s.onClosing == nil || s.IsDestroyed() {
 		return false
@@ -245,8 +217,12 @@ func (s *Surface) present(fn func()) {
 			return
 		}
 		s.foreground = !s.options.NoActivate
-		if !s.native && (s.closeFailedOverlay() || s.failIfUnavailable()) {
+		if !s.native && s.failIfUnavailable() {
 			return
+		}
+		if s.pendingBounds {
+			s.pendingBounds = false
+			s.window.SetFrame(s.frame.frame(true))
 		}
 		fn()
 	})
@@ -259,7 +235,7 @@ func (s *Surface) Show() {
 			return
 		}
 		s.window.Show()
-		if !s.native && !s.options.NoActivate {
+		if !s.native {
 			s.window.Focus()
 		}
 	})
@@ -275,6 +251,11 @@ func (s *Surface) Hide() {
 		s.presentGen++
 		s.foreground = false
 		s.failureQueued = false
+		// Hiding the HWND alone leaves WebView2's transparent window over
+		// the desktop, intercepting clicks. Minimize first to move both offscreen.
+		if s.options.Main && s.app.scope.Env().OS() == core.OSWindows && s.window.Visible() && !s.state.minimized {
+			desktop.MinimizeWindow(s.window.Scope())
+		}
 		// Explicit hides already run the tray controller's closing policy.
 		if s.onHidden == nil {
 			s.state.visible = false
@@ -284,6 +265,22 @@ func (s *Surface) Hide() {
 }
 
 func (s *Surface) Focus() { s.present(func() { s.window.Focus() }) }
+
+// CloseAfterBlur lets an in-flight foreground change finish before the
+// key window goes away. Both callbacks expire with this surface.
+func (s *Surface) CloseAfterBlur(timeout time.Duration) {
+	s.do(func() {
+		cx := s.window.Scope()
+		cx.Run(func() {
+			cx.AfterFunc(timeout, s.window.Close)
+			cx.Effect(func() {
+				if !s.window.Focused() {
+					cx.Post(s.window.Close)
+				}
+			})
+		})
+	})
+}
 
 // Close and Destroy permanently dispose a window. Only user actions run the policy.
 func (s *Surface) Close() { s.Destroy() }
@@ -315,7 +312,7 @@ func (s *Surface) SetAlwaysOnTop(on bool) {
 func (s *Surface) SetTitle(title string) { s.do(func() { desktop.SetTitle(s.window.Scope(), title) }) }
 
 func (s *Surface) snapshot() (v windowState) {
-	s.do(func() { v = s.state; v.visible = s.window.Visible(); v.focused = s.focused() })
+	s.do(func() { v = s.state; v.visible = s.window.Visible(); v.focused = s.window.Focused() })
 	return
 }
 
@@ -340,6 +337,14 @@ func (s *Surface) SetMinimumSize(w, h int) {
 func (s *Surface) SetBounds(r Rectangle) {
 	s.do(func() {
 		s.frame = r
+		// NSGo on Windows may process the first batch during title bar
+		// setup, then re-center at the creation size. Send the main frame
+		// in the same batch as its first Show or Focus instead.
+		if s.options.Main && !s.shown && !s.window.Visible() && s.app.scope.Env().OS() == core.OSWindows {
+			s.pendingBounds = true
+			return
+		}
+		s.pendingBounds = false
 		s.window.SetFrame(r.frame(true))
 	})
 }
@@ -352,8 +357,7 @@ func capabilities() (c desktop.WindowCapabilities) {
 	return
 }
 
-// CanNativeOverlay checks desktop placement and compositing independently
-// of the optional WebView transparency extension.
+// CanNativeOverlay checks desktop placement and compositing.
 func CanNativeOverlay() bool {
 	c := capabilities()
 	return c.Place && c.Transparent
